@@ -182,6 +182,40 @@ export function bankFor(cwd, config) {
 }
 
 // ---------------------------------------------------------------------------
+// branch naming — a tag on the item, never the bank id
+// ---------------------------------------------------------------------------
+
+/**
+ * `branch:<name>` for the retain item. Thirty-second cache: a burst of turns
+ * costs one `git` fork, yet a checkout made mid-session is picked up. A detached
+ * HEAD is `detached`, and a directory outside git gets no tag at all.
+ */
+const BRANCH_TTL_MS = 30_000
+const branchCache = new Map()
+
+export function branchFor(cwd) {
+  const directory = path.resolve(cwd || process.cwd())
+  const cached = branchCache.get(directory)
+  if (cached && Date.now() - cached.at < BRANCH_TTL_MS) return cached.value
+  const options = { cwd: directory, encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }
+  let value
+  try {
+    value = execFileSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], options).trim() || undefined
+  } catch {
+    /* detached HEAD (or no repository) — tell them apart below */
+  }
+  if (value === undefined) {
+    try {
+      value = execFileSync("git", ["rev-parse", "--short", "HEAD"], options).trim() ? "detached" : undefined
+    } catch {
+      value = undefined
+    }
+  }
+  branchCache.set(directory, { value, at: Date.now() })
+  return value
+}
+
+// ---------------------------------------------------------------------------
 // state — `~/.dsh/hindsight-digest/state.json`
 // ---------------------------------------------------------------------------
 
@@ -315,7 +349,7 @@ async function postRetain(config, bank, payload) {
 // flush
 // ---------------------------------------------------------------------------
 
-function buildPayload(config, bank, sessionId, digest, batch) {
+function buildPayload(config, bank, sessionId, digest, batch, branch) {
   const fromSeq = batch[0].seq
   const toSeq = batch[batch.length - 1].seq
   let lastTime = Date.now()
@@ -334,7 +368,7 @@ function buildPayload(config, bank, sessionId, digest, batch) {
       document_id: `conversation:${sessionId}`,
       update_mode: "append",
       timestamp: new Date(lastTime).toISOString(),
-      tags: [...RETAIN_TAGS],
+      tags: branch ? [...RETAIN_TAGS, `branch:${branch}`] : [...RETAIN_TAGS],
     },
   }
 }
@@ -362,6 +396,7 @@ export async function flushSession(agent) {
   const cwd = session.header.cwd || process.cwd()
   const bank = bankFor(cwd, config)
   if (!bank) return
+  const branch = branchFor(cwd)
 
   const sessions = loadState().sessions
   const maxSeq = own[own.length - 1].seq
@@ -374,11 +409,16 @@ export async function flushSession(agent) {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       writes: 0,
+      bank,
     }
     if (preexisting) record.skippedBackfill = true
     saveState()
     if (preexisting) return
   }
+
+  // The bank is kept on the record so a failed write can be replayed from
+  // another session, with no live agent to ask for a cwd.
+  record.bank = bank
 
   // A previous attempt failed after the server may already have accepted it:
   // replay the exact same operation_id before building anything new.
@@ -404,7 +444,7 @@ export async function flushSession(agent) {
     return
   }
 
-  const payload = buildPayload(config, bank, sessionId, digest, batch)
+  const payload = buildPayload(config, bank, sessionId, digest, batch, branch)
   const written = await postRetain(config, bank, payload)
   record.updatedAt = new Date().toISOString()
   if (!written) {
@@ -416,6 +456,47 @@ export async function flushSession(agent) {
   record.writes = (record.writes ?? 0) + 1
   record.documentId = payload.item.document_id
   saveState()
+  // A successful write is the cheapest moment to retry someone else's failure.
+  await replayOrphans(sessionId)
+}
+
+let replayingOrphans = false
+
+/**
+ * Re-send a failed write that belongs to a session other than the one being
+ * flushed. The batch is kept in state with its own `bank` and `operation_id`, so
+ * the retry is the same request the server already knows how to dedupe — a
+ * session does not have to come back to life for its text to land. Runs after a
+ * successful write and once at startup, one sweep at a time.
+ */
+export async function replayOrphans(currentSessionId) {
+  if (replayingOrphans) return
+  const config = resolveConfig()
+  if (config.disabled || !config.apiUrl || !config.apiToken) return
+  replayingOrphans = true
+  try {
+    const sessions = loadState().sessions
+    for (const [sessionId, record] of Object.entries(sessions)) {
+      if (sessionId === currentSessionId) continue
+      const pending = record?.pending
+      if (!pending) continue
+      const bank = typeof record.bank === "string" && record.bank ? record.bank : ""
+      if (!bank) {
+        logWarn(`pending write for ${sessionId} has no recorded bank (pre-0.3.1 state); leaving it alone`)
+        continue
+      }
+      if (!(await postRetain(config, bank, pending))) continue
+      record.seq = pending.toSeq
+      record.updatedAt = new Date().toISOString()
+      record.writes = (record.writes ?? 0) + 1
+      delete record.pending
+      saveState()
+    }
+  } catch (error) {
+    logError("orphan replay", error, config)
+  } finally {
+    replayingOrphans = false
+  }
 }
 
 /**
@@ -466,6 +547,8 @@ export function apply(ctx) {
     return
   }
   loadState()
+  // Recover whatever the previous process failed to write before it exited.
+  void replayOrphans(undefined)
 
   // DSH 0.2.x offers no `agent/session-start` (older harness docs still name
   // it); the real edges are `agent/turn-stopping` below and `agent/disposed`.

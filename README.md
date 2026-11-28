@@ -82,7 +82,7 @@ A worktree folds onto its main tree (the git **common** dir's parent), so a
 linked worktree does not mint a second bank.
 
 State lives in `~/.dsh/hindsight-digest/state.json`: one record per session with
-the last processed `seq`. It is written atomically (tmp + rename); if it cannot
+the last processed `seq`, the `bank` it writes to, and any `pending` batch. It is written atomically (tmp + rename); if it cannot
 be written the plugin keeps the cursor in memory for the life of the process and
 says so once.
 
@@ -103,6 +103,15 @@ says so once.
 * **Cursor after success only** — a failed write keeps the batch as `pending`
   and the next flush replays it with the *same* `operation_id`, so the server's
   dedupe keeps the document single instead of appending the tail twice.
+* **Branch tag** — when the session's cwd is inside a git repository the item
+  also carries `branch:<name>` (a detached HEAD is `branch:detached`; outside
+  git there is no tag). It is a tag on the item, **never part of the bank id**:
+  the bank stays one per project, and recall only filters on it if the reader
+  sets `recallTags`.
+* **Failed writes are replayed from anywhere** — a batch whose write failed is
+  retried by its own session, by any other session that writes successfully, and
+  once at startup. The record keeps the bank and the `operation_id`, so the
+  replay is the same request the server already dedupes.
 * **Never throws** — every hook path catches; a throwing `turn-stopping`
   listener would end the turn with an error.
 
@@ -138,7 +147,7 @@ Authorization: Bearer {apiToken}
     "document_id": "conversation:<sessionId>",
     "update_mode": "append",
     "timestamp": "<ISO of the last event in the batch>",
-    "tags": ["source:conversation", "harness:dsh"]
+    "tags": ["source:conversation", "harness:dsh", "branch:<name>"]
   }],
   "async": true,
   "operation_id": "<uuid5-shaped sha1 of apiUrl|bank|session|fromSeq|toSeq>"

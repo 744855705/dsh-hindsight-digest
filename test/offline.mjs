@@ -13,6 +13,7 @@
  * Exit code 0 = every check passed; 1 = at least one failed.
  */
 
+import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -460,6 +461,102 @@ await test("flushIntervalMinutes is ignored with a single warning", async () => 
   mod.resolveConfig()
   restoreAll()
   equal(logs.filter((line) => line.includes("flushIntervalMinutes")).length, 1, "warned exactly once")
+})
+
+// ---------------------------------------------------------------------------
+// branch tag and orphan replay (0.3.1)
+// ---------------------------------------------------------------------------
+
+await test("a git checkout stamps branch:<name> on the item", async () => {
+  const { home } = makeHome()
+  const repo = mkdtempSync(path.join(tmpdir(), "digest-repo-"))
+  execFileSync("git", ["init", "-q", "-b", "feature/x"], { cwd: repo, stdio: "ignore" })
+  const mod = await freshModule(home)
+  const events = [userEvent(0, "分支上的问题"), assistantEvent(1, "分支上的回答")]
+  const calls = stubFetch(() => jsonResponse(200))
+  await mod.flush(fakeAgent({ id: "session-branch", cwd: repo, events }))
+  equal(calls.length, 1, "one write")
+  equal(calls[0].body.items[0].tags,
+    ["source:conversation", "harness:dsh", "branch:feature/x"],
+    "branch tag on the item")
+  equal(mod.branchFor(repo), "feature/x", "resolver agrees")
+})
+
+await test("a directory outside git carries no branch tag", async () => {
+  const { home, cwd } = makeHome()
+  const mod = await freshModule(home)
+  const events = [userEvent(0, "非 git 目录的问题"), assistantEvent(1, "回答")]
+  const calls = stubFetch(() => jsonResponse(200))
+  await mod.flush(fakeAgent({ id: "session-nogit", cwd, events }))
+  equal(calls.length, 1, "one write")
+  equal(calls[0].body.items[0].tags, ["source:conversation", "harness:dsh"], "no branch tag")
+  equal(mod.branchFor(cwd), undefined, "resolver returns undefined")
+})
+
+await test("another session's write replays a dead session's pending", async () => {
+  const { home, cwd } = makeHome()
+  const mod = await freshModule(home)
+  let failNext = true
+  const calls = stubFetch(() => {
+    if (failNext) {
+      failNext = false
+      throw new Error("connection reset")
+    }
+    return jsonResponse(200)
+  })
+
+  const dead = fakeAgent({ id: "session-dead", cwd, events: [userEvent(0, "死者的问题"), assistantEvent(1, "死者的回答")] })
+  await mod.flush(dead)
+  equal(calls.length, 1, "the dead session failed")
+  const afterFailure = readState(home)
+  check(Boolean(afterFailure.sessions["session-dead"].pending), "pending kept")
+  equal(afterFailure.sessions["session-dead"].bank, `dsh::${path.basename(cwd)}`, "bank recorded on the record")
+
+  const live = fakeAgent({ id: "session-live", cwd, events: [userEvent(0, "活着的问题"), assistantEvent(1, "活着的回答")] })
+  await mod.flush(live)
+  equal(calls.length, 3, "live write plus the dead session's replay")
+  equal(calls[2].body.operation_id, calls[0].body.operation_id, "same operation_id as the failed attempt")
+  equal(calls[2].body.items[0].document_id, "conversation:session-dead", "replays the dead session's document")
+  const state = readState(home)
+  equal(state.sessions["session-dead"].writes, 1, "replay counted as a write")
+  check(!state.sessions["session-dead"].pending, "pending cleared")
+
+  await mod.replayOrphans("session-live")
+  equal(calls.length, 3, "a second sweep sends nothing")
+})
+
+await test("startup replays a pending left by the previous process", async () => {
+  const { home, cwd } = makeHome()
+  const bank = `dsh::${path.basename(cwd)}`
+  const pending = {
+    fromSeq: 0,
+    toSeq: 1,
+    operationId: "11111111-1111-5111-8111-111111111111",
+    item: {
+      content: "## 用户\n\n上一进程留下的",
+      document_id: "conversation:session-previous",
+      update_mode: "append",
+      timestamp: "2026-11-01T00:00:00.000Z",
+      tags: ["source:conversation", "harness:dsh"],
+    },
+  }
+  mkdirSync(path.join(home, "hindsight-digest"), { recursive: true })
+  writeFileSync(path.join(home, "hindsight-digest", "state.json"), JSON.stringify({
+    version: 2,
+    sessions: { "session-previous": { seq: -1, bank, pending } },
+  }))
+  const mod = await freshModule(home)
+  const calls = stubFetch(() => jsonResponse(200))
+  mod.apply({ on: () => {} })
+  // The POST is recorded before the record is rewritten, so poll for both.
+  for (let spin = 0; spin < 50; spin += 1) {
+    const settled = calls.length > 0 && !readState(home).sessions["session-previous"].pending
+    if (settled) break
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  equal(calls.length, 1, "startup replay happened")
+  equal(calls[0].body.operation_id, pending.operationId, "same operation_id")
+  check(!readState(home).sessions["session-previous"].pending, "pending cleared")
 })
 
 // ---------------------------------------------------------------------------
