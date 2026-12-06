@@ -32,16 +32,36 @@ import path from "node:path"
 import { extractDigest } from "./src/digest.js"
 
 export const name = "hindsight-digest"
-export const inject = ["agents"]
 
 /** Sessions that predate this process are history, not input (no backfill). */
 const BOOT_AT = Date.now()
 
+const HARNESS = "dsh"
 const DEFAULT_BANK_TEMPLATE = "dsh::{gitProject}"
 const RETAIN_TAGS = ["source:conversation", "harness:dsh"]
 const REQUEST_TIMEOUT_MS = 5000
 const STATE_VERSION = 2
 const MAX_STATE_SESSIONS = 200
+
+/**
+ * The environment keys the official plugin reads. Both halves of the pair must
+ * resolve the same server, bank and opt-out from one place, so this plugin
+ * reads them too, in the same order (see `upstreamConfig`).
+ */
+const ENV = {
+  config: "HINDSIGHT_CONFIG",
+  apiUrl: "HINDSIGHT_API_URL",
+  apiToken: "HINDSIGHT_API_TOKEN",
+  bankId: "HINDSIGHT_BANK_ID",
+  bankIdTemplate: "HINDSIGHT_BANK_ID_TEMPLATE",
+  dynamicBankId: "HINDSIGHT_DYNAMIC_BANK_ID",
+  resolveWorktrees: "HINDSIGHT_RESOLVE_WORKTREES",
+  disabled: "HINDSIGHT_DISABLED",
+  retainSessions: "HINDSIGHT_RETAIN_SESSIONS",
+  channel: "HINDSIGHT_CHANNEL_ID",
+  user: "HINDSIGHT_USER_ID",
+}
+const ENV_BOOLEANS = new Set(["dynamicBankId", "resolveWorktrees", "disabled", "retainSessions"])
 
 // ---------------------------------------------------------------------------
 // paths
@@ -64,7 +84,7 @@ function overrideConfigFile() {
 }
 
 function sharedConfigFile() {
-  return path.join(homeDir(), ".hindsight", "coding-agent.json")
+  return process.env[ENV.config] || path.join(homeDir(), ".hindsight", "coding-agent.json")
 }
 
 // ---------------------------------------------------------------------------
@@ -118,18 +138,46 @@ function noteObsoleteInterval(merged) {
   logWarn("flushIntervalMinutes is no longer used (writes happen every turn); ignoring it")
 }
 
+/** The environment layer, typed the way the official plugin types it. */
+function envConfig() {
+  const out = {}
+  for (const [key, name] of Object.entries(ENV)) {
+    if (key === "config") continue
+    const value = process.env[name]
+    if (value === undefined || value.trim() === "") continue
+    out[key] = ENV_BOOLEANS.has(key)
+      ? ["1", "true", "yes", "on"].includes(value.trim().toLowerCase())
+      : value
+  }
+  return out
+}
+
+/**
+ * Exactly what the official plugin resolves: the environment first, then the
+ * shared file over it, then that file's `harnesses.dsh` layer over everything.
+ * Keeping this in one function is what makes the bank and the opt-out agree.
+ */
+export function upstreamConfig() {
+  const file = readJsonFile(sharedConfigFile()) ?? {}
+  const harness = file.harnesses && typeof file.harnesses === "object" ? file.harnesses[HARNESS] : undefined
+  return {
+    ...envConfig(),
+    ...file,
+    ...(harness && typeof harness === "object" ? harness : {}),
+  }
+}
+
 /**
  * Resolve the effective configuration.
  *
- * `~/.hindsight/coding-agent.json` is shared with every other Hindsight
- * coding-agent harness and therefore wins nothing; `~/.dsh/hindsight-digest.json`
- * overrides it key by key. Both are re-read on every turn so a fix takes effect
- * without a restart (the host keeps no copy of these files).
+ * The official plugin's view (`upstreamConfig`) comes first, then this plugin's
+ * own `~/.dsh/hindsight-digest.json` overrides it key by key. Everything is
+ * re-read on every turn so a fix takes effect without a restart (the host keeps
+ * no copy of these files).
  */
 export function resolveConfig() {
-  const shared = readJsonFile(sharedConfigFile()) ?? {}
   const override = readJsonFile(overrideConfigFile()) ?? {}
-  const merged = { ...shared, ...override }
+  const merged = { ...upstreamConfig(), ...override }
   noteObsoleteInterval(merged)
   const apiUrl = typeof merged.apiUrl === "string" ? merged.apiUrl.trim().replace(/\/+$/, "") : ""
   const apiToken = typeof merged.apiToken === "string" ? merged.apiToken.trim() : ""
@@ -137,7 +185,20 @@ export function resolveConfig() {
     ? merged.bankIdTemplate.trim()
     : DEFAULT_BANK_TEMPLATE
   const fixedBank = typeof merged.bankId === "string" && merged.bankId.trim() ? merged.bankId.trim() : ""
-  return { apiUrl, apiToken, template, fixedBank, disabled: merged.disabled === true }
+  return {
+    apiUrl,
+    apiToken,
+    template,
+    fixedBank,
+    // `dynamicBankId: true` means "ignore bankId and render the template".
+    dynamic: merged.dynamicBankId === true,
+    // `false` keeps `{gitProject}` at the plain directory name, as upstream does.
+    resolveWorktrees: merged.resolveWorktrees !== false,
+    disabled: merged.disabled === true,
+    // Observed, never obeyed: the official plugin owns its session write-back,
+    // and `flushSession` only reports when that switch has been turned back on.
+    upstreamRetainSessions: merged.retainSessions === true,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -165,20 +226,51 @@ function gitRootFor(cwd) {
   return undefined
 }
 
-/** `{gitProject}` — git work-tree root basename, else the directory basename. */
-export function projectName(cwd) {
+/**
+ * `{gitProject}` — git work-tree root basename, else the directory basename.
+ * `foldWorktrees: false` keeps the plain directory name, which is what the
+ * official plugin's `resolveWorktrees: false` resolves to.
+ */
+export function projectName(cwd, foldWorktrees = true) {
   const directory = path.resolve(cwd || process.cwd())
-  const cached = projectNameCache.get(directory)
+  const key = `${foldWorktrees ? "fold" : "dir"}\u0000${directory}`
+  const cached = projectNameCache.get(key)
   if (cached !== undefined) return cached
-  const root = gitRootFor(directory)
+  const root = foldWorktrees ? gitRootFor(directory) : undefined
   const resolved = path.basename(root || directory) || "workspace"
-  projectNameCache.set(directory, resolved)
+  projectNameCache.set(key, resolved)
   return resolved
 }
 
+const unknownPlaceholders = new Set()
+
+/**
+ * Fill `{name}` placeholders the way the official plugin's `applyTemplate`
+ * does, including its `unknown` for a name it cannot resolve — otherwise the two
+ * plugins would mint different bank ids from the same template.
+ */
+export function applyTemplate(template, resolvers) {
+  return String(template).replace(/\{([A-Za-z0-9_]+)\}/g, (match, name) => {
+    const resolve = resolvers[name]
+    if (typeof resolve === "function") return String(resolve())
+    if (!unknownPlaceholders.has(name)) {
+      unknownPlaceholders.add(name)
+      logWarn(`bankIdTemplate placeholder {${name}} is unknown; using "unknown" (valid: ${Object.keys(resolvers).sort().join(", ")})`)
+    }
+    return "unknown"
+  })
+}
+
 export function bankFor(cwd, config) {
-  if (config.fixedBank) return config.fixedBank
-  return config.template.replace(/\{gitProject\}/g, () => projectName(cwd))
+  if (!config.dynamic && config.fixedBank) return config.fixedBank
+  const directory = path.resolve(cwd || process.cwd())
+  return applyTemplate(config.template, {
+    harness: () => HARNESS,
+    project: () => path.basename(directory) || "workspace",
+    gitProject: () => projectName(directory, config.resolveWorktrees !== false),
+    channel: () => process.env[ENV.channel] || "default",
+    user: () => process.env[ENV.user] || "anonymous",
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -229,6 +321,7 @@ function loadState() {
   state = {
     version: STATE_VERSION,
     bootAt: new Date(BOOT_AT).toISOString(),
+    ...(parsed && typeof parsed.upstreamRetain === "string" ? { upstreamRetain: parsed.upstreamRetain } : {}),
     sessions: parsed && typeof parsed.sessions === "object" && parsed.sessions ? parsed.sessions : {},
   }
   return state
@@ -260,8 +353,22 @@ function saveState() {
 // host accessors
 // ---------------------------------------------------------------------------
 
-/** Session events, `snapshotEvents()` first, `.events` as the documented fallback. */
-export function sessionEvents(session) {
+/**
+ * Session events for a whole-log read.
+ *
+ * `readEvents()` is the supported reader; `snapshotEvents()` is the older
+ * synchronous one DSH deprecated but still implements, kept as the fallback so
+ * an older host keeps working; `.events` is the last resort.
+ */
+export async function sessionEvents(session) {
+  if (session && typeof session.readEvents === "function") {
+    try {
+      const events = await session.readEvents()
+      if (Array.isArray(events)) return events
+    } catch {
+      /* fall through to the synchronous readers */
+    }
+  }
   if (session && typeof session.snapshotEvents === "function") {
     try {
       const snapshot = session.snapshotEvents()
@@ -278,7 +385,7 @@ let contractWarned = false
 function warnContractOnce() {
   if (contractWarned) return
   contractWarned = true
-  logWarn("host contract mismatch (no session.snapshotEvents()/session.events) — going idle")
+  logWarn("host contract mismatch (no session.readEvents()/snapshotEvents()/session.events) — going idle")
 }
 
 // ---------------------------------------------------------------------------
@@ -373,17 +480,44 @@ function buildPayload(config, bank, sessionId, digest, batch, branch) {
   }
 }
 
-export async function flushSession(agent) {
+/** A flush accepts either the agent the host hands a listener, or a Session. */
+function sessionOf(target) {
+  if (!target) return undefined
+  return target.session ?? target
+}
+
+let upstreamRetainWarned = false
+
+/**
+ * The official plugin's session write-back defaults to on and is held off only
+ * by `retainSessions: false`. If it comes back, both plugins append to
+ * `conversation:<sessionId>` and its non-append path rewrites the whole
+ * document; say so once, and leave a mark in the state file.
+ */
+function warnUpstreamRetain() {
+  if (upstreamRetainWarned) return
+  upstreamRetainWarned = true
+  logWarn("the official hindsight plugin has session write-back ON (retainSessions) — set retainSessions: false or the two writers will fight over conversation:<sessionId>")
+  try {
+    loadState().upstreamRetain = new Date().toISOString()
+    saveState()
+  } catch {
+    /* state is best effort; the warning already happened */
+  }
+}
+
+export async function flushSession(target) {
   const config = resolveConfig()
   if (config.disabled || !config.apiUrl || !config.apiToken) return
+  if (config.upstreamRetainSessions) warnUpstreamRetain()
 
-  const session = agent?.session
+  const session = sessionOf(target)
   const sessionId = session?.header?.id
   if (typeof sessionId !== "string" || !sessionId) return
   // A subagent's turns are the parent's tool behaviour, not user conversation.
   if (session.header.origin === "subagent") return
 
-  const events = sessionEvents(session)
+  const events = await sessionEvents(session)
   if (!events) {
     warnContractOnce()
     return
@@ -512,8 +646,8 @@ const inFlight = new Map()
  * `again`, and the running pass reads the cursor again immediately instead of
  * letting that turn wait.
  */
-export function flush(agent) {
-  const sessionId = agent?.session?.header?.id
+export function flush(target) {
+  const sessionId = sessionOf(target)?.header?.id
   if (typeof sessionId !== "string" || !sessionId) return Promise.resolve()
   const running = inFlight.get(sessionId)
   if (running) {
@@ -525,7 +659,7 @@ export function flush(agent) {
     try {
       do {
         entry.again = false
-        await flushSession(agent)
+        await flushSession(target)
       } while (entry.again)
     } catch (error) {
       logError("flush", error, resolveConfig())
@@ -560,6 +694,13 @@ export function apply(ctx) {
       logError("turn-stopping", error, resolveConfig())
     }
   })
+  // A cancelled turn aborts before that dispatch, but the loop still appends
+  // `turn/end` in its `finally`; catching that keeps an interrupted turn's text
+  // from waiting for `agent/disposed`, which may be hours away.
+  ctx.on("session/event", (session, event) => {
+    if (!event || event.type !== "turn/end") return
+    void flush(session).catch((error) => logError("turn/end flush", error, resolveConfig()))
+  })
   ctx.on("agent/disposed", ({ agent }) => {
     // Last chance to capture the tail of a session that is going away. The
     // returned promise is ignored by the emit dispatch; a test awaits it.
@@ -567,4 +708,4 @@ export function apply(ctx) {
   })
 }
 
-export default { name, inject, apply }
+export default { name, apply }

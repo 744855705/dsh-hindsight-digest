@@ -373,6 +373,170 @@ await test("a subagent session is ignored", async () => {
 })
 
 // ---------------------------------------------------------------------------
+// host contract and configuration parity (0.3.2)
+// ---------------------------------------------------------------------------
+
+await test("readEvents is preferred over the deprecated snapshotEvents", async () => {
+  const { home, cwd } = makeHome()
+  const mod = await freshModule(home)
+  const events = [userEvent(0, "新读取路径"), assistantEvent(1, "回答")]
+  let snapshotCalls = 0
+  const agent = {
+    id: "session-read",
+    session: {
+      header: { id: "session-read", cwd },
+      inheritedEventCount: 0,
+      readEvents: async () => events,
+      snapshotEvents: () => {
+        snapshotCalls += 1
+        return events
+      },
+    },
+  }
+  const calls = stubFetch(() => jsonResponse(200))
+  await mod.flush(agent)
+  equal(calls.length, 1, "one write")
+  equal(snapshotCalls, 0, "the deprecated reader was not used")
+})
+
+await test("flush accepts a Session, not only an agent", async () => {
+  const { home, cwd } = makeHome()
+  const mod = await freshModule(home)
+  const events = [userEvent(0, "直接给 session"), assistantEvent(1, "回答")]
+  const session = {
+    header: { id: "session-direct", cwd },
+    inheritedEventCount: 0,
+    snapshotEvents: () => events,
+  }
+  const calls = stubFetch(() => jsonResponse(200))
+  await mod.flush(session)
+  equal(calls.length, 1, "one write")
+  check(calls[0].body.items[0].content.includes("直接给 session"), "content from the session")
+})
+
+await test("apply() flushes a turn/end that no turn-stopping saw", async () => {
+  const { home, cwd } = makeHome()
+  const mod = await freshModule(home)
+  const handlers = new Map()
+  mod.apply({ on: (event, listener) => { handlers.set(event, listener) } })
+  check(handlers.has("session/event"), "session/event wired")
+  check(!("inject" in mod), "no inject export")
+
+  const events = [userEvent(0, "被中断的一轮"), assistantEvent(1, "中断前的回答")]
+  const agent = fakeAgent({ id: "session-interrupted", cwd, events })
+  const calls = stubFetch(() => jsonResponse(200))
+
+  await handlers.get("session/event")(agent.session, { type: "user/message" })
+  equal(calls.length, 0, "an ordinary event writes nothing")
+
+  handlers.get("session/event")(agent.session, { type: "turn/end" })
+  for (let spin = 0; spin < 50 && calls.length === 0; spin += 1) {
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  equal(calls.length, 1, "turn/end flushed the tail")
+  check(calls[0].body.items[0].content.includes("被中断的一轮"), "the interrupted turn is in memory")
+})
+
+await test("bankIdTemplate fills every placeholder the official plugin knows", async () => {
+  const { home, cwd } = makeHome()
+  const override = path.join(home, "hindsight-digest.json")
+  writeFileSync(override, JSON.stringify({
+    apiUrl: "http://digest.invalid:39197",
+    apiToken: "test-token-000000000000",
+    bankIdTemplate: "dsh::{project}|{gitProject}|{harness}|{channel}|{user}|{nope}",
+  }))
+  delete process.env.HINDSIGHT_CHANNEL_ID
+  delete process.env.HINDSIGHT_USER_ID
+  const mod = await freshModule(home)
+  const events = [userEvent(0, "占位符"), assistantEvent(1, "回答")]
+  const calls = stubFetch(() => jsonResponse(200))
+  await mod.flush(fakeAgent({ id: "session-template", cwd, events }))
+  const name = path.basename(cwd)
+  const bank = `dsh::${name}|${name}|dsh|default|anonymous|unknown`
+  equal(calls[0].url, `http://digest.invalid:39197/v1/default/banks/${encodeURIComponent(bank)}/memories`, "bank id")
+})
+
+await test("the environment supplies the server when the config files do not", async () => {
+  const { home, cwd } = makeHome()
+  const override = path.join(home, "hindsight-digest.json")
+  writeFileSync(override, JSON.stringify({ bankIdTemplate: "dsh::{gitProject}" }))
+  const upstream = path.join(home, "upstream.json")
+  writeFileSync(upstream, "{}")
+  process.env.HINDSIGHT_CONFIG = upstream
+  process.env.HINDSIGHT_API_URL = "http://env.invalid:39197"
+  process.env.HINDSIGHT_API_TOKEN = "env-token-000000000000"
+  try {
+    const mod = await freshModule(home)
+    const calls = stubFetch(() => jsonResponse(200))
+    await mod.flush(fakeAgent({ id: "session-env", cwd, events: [userEvent(0, "环境变量"), assistantEvent(1, "回答")] }))
+    equal(calls.length, 1, "one write")
+    check(String(calls[0].url).startsWith("http://env.invalid:39197/"), "environment server used")
+  } finally {
+    delete process.env.HINDSIGHT_CONFIG
+    delete process.env.HINDSIGHT_API_URL
+    delete process.env.HINDSIGHT_API_TOKEN
+  }
+})
+
+await test("the shared file wins over the environment, as it does upstream", async () => {
+  const { home, cwd } = makeHome()
+  const override = path.join(home, "hindsight-digest.json")
+  writeFileSync(override, JSON.stringify({ bankIdTemplate: "dsh::{gitProject}" }))
+  const upstream = path.join(home, "upstream.json")
+  writeFileSync(upstream, JSON.stringify({ apiUrl: "http://file.invalid:39197" }))
+  process.env.HINDSIGHT_CONFIG = upstream
+  process.env.HINDSIGHT_API_URL = "http://env.invalid:39197"
+  process.env.HINDSIGHT_API_TOKEN = "env-token-000000000000"
+  try {
+    const mod = await freshModule(home)
+    const calls = stubFetch(() => jsonResponse(200))
+    await mod.flush(fakeAgent({ id: "session-file-wins", cwd, events: [userEvent(0, "文件优先"), assistantEvent(1, "回答")] }))
+    equal(calls.length, 1, "one write")
+    check(String(calls[0].url).startsWith("http://file.invalid:39197/"), "the file won")
+  } finally {
+    delete process.env.HINDSIGHT_CONFIG
+    delete process.env.HINDSIGHT_API_URL
+    delete process.env.HINDSIGHT_API_TOKEN
+  }
+})
+
+await test("resolveWorktrees: false keeps the plain directory name", async () => {
+  const { home } = makeHome()
+  const repo = mkdtempSync(path.join(tmpdir(), "digest-wt-"))
+  const sub = path.join(repo, "pkg")
+  mkdirSync(sub)
+  execFileSync("git", ["init", "-q", repo], { stdio: "ignore" })
+  const mod = await freshModule(home)
+  equal(mod.bankFor(sub, mod.resolveConfig()), `dsh::${path.basename(repo)}`, "worktree folded by default")
+  const override = path.join(home, "hindsight-digest.json")
+  const base = JSON.parse(readFileSync(override, "utf8"))
+  writeFileSync(override, JSON.stringify({ ...base, resolveWorktrees: false }))
+  equal(mod.bankFor(sub, mod.resolveConfig()), "dsh::pkg", "plain directory name when folding is off")
+})
+
+await test("a re-enabled official write-back is reported once", async () => {
+  const { home, cwd } = makeHome()
+  const upstream = path.join(home, "upstream.json")
+  writeFileSync(upstream, JSON.stringify({ retainSessions: true }))
+  process.env.HINDSIGHT_CONFIG = upstream
+  try {
+    const mod = await freshModule(home)
+    captureLogs()
+    const calls = stubFetch(() => jsonResponse(200))
+    const agent = fakeAgent({ id: "session-upstream", cwd, events: [userEvent(0, "上游开着"), assistantEvent(1, "回答")] })
+    await mod.flush(agent)
+    await mod.flush(agent)
+    restoreAll()
+    equal(calls.length, 1, "the write still happened")
+    equal(logs.filter((line) => line.includes("retainSessions")).length, 1, "warned exactly once")
+    check(Boolean(readState(home).upstreamRetain), "state records the warning")
+  } finally {
+    delete process.env.HINDSIGHT_CONFIG
+    restoreAll()
+  }
+})
+
+// ---------------------------------------------------------------------------
 // immediate write (0.3.0)
 // ---------------------------------------------------------------------------
 
@@ -418,6 +582,7 @@ await test("a second turn during an in-flight POST is not dropped", async () => 
   }
 
   const first = mod.flush(agent)
+  await new Promise((resolve) => setImmediate(resolve))
   equal(calls.length, 1, "the first POST started")
   events.push(userEvent(2, "第二轮问题"), assistantEvent(3, "第二轮回答"))
   const second = mod.flush(agent)
@@ -618,7 +783,10 @@ if (logPath) {
         }
       }
     }
-    check(Boolean(window), "no turn with two user messages in this log")
+    if (!window) {
+      console.log("     (skipped: this log has no turn with two user messages)")
+      return
+    }
     const slice = extractDigest(events, { afterSeq: window.from - 1 })
     const firstText = window.first.data.content.map((block) => block.text).join("").trim().slice(0, 24)
     const secondText = window.second.data.content.map((block) => block.text).join("").trim().slice(0, 24)

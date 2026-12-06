@@ -65,21 +65,30 @@ read per turn, so a restart is never needed for config changes.
 
 ## Configure
 
-Resolution order, later wins key by key:
+Resolution order, later wins key by key — the first three are exactly what the
+official plugin resolves, so both halves read one configuration:
 
-1. `~/.hindsight/coding-agent.json` — shared with every Hindsight coding agent
-2. `~/.dsh/hindsight-digest.json` — this plugin only
+1. the environment — `HINDSIGHT_API_URL`, `HINDSIGHT_API_TOKEN`,
+   `HINDSIGHT_BANK_ID`, `HINDSIGHT_BANK_ID_TEMPLATE`, `HINDSIGHT_DYNAMIC_BANK_ID`,
+   `HINDSIGHT_RESOLVE_WORKTREES`, `HINDSIGHT_DISABLED`, `HINDSIGHT_RETAIN_SESSIONS`
+2. `$HINDSIGHT_CONFIG`, default `~/.hindsight/coding-agent.json` — shared with
+   every Hindsight coding agent; its `harnesses.dsh` layer wins over its top level
+3. `~/.dsh/hindsight-digest.json` — this plugin only
 
 | key | meaning |
 |---|---|
 | `apiUrl` | Hindsight server root, e.g. `http://host:39197` |
 | `apiToken` | bearer token (never logged, never placed in argv) |
-| `bankId` | pin one bank, overriding the template |
-| `bankIdTemplate` | default `dsh::{gitProject}`; `{gitProject}` = git work-tree root basename, else the directory basename |
+| `bankId` | pin one bank, overriding the template (unless `dynamicBankId: true`) |
+| `bankIdTemplate` | default `dsh::{gitProject}`; placeholders match the official plugin — `{gitProject}` `{project}` `{harness}` `{channel}` `{user}`, and an unknown name becomes `unknown` |
+| `resolveWorktrees` | `false` keeps `{gitProject}` at the plain directory name |
+| `dynamicBankId` | `true` renders the template even when `bankId` is set |
 | `disabled` | `true` writes nothing |
 
 A worktree folds onto its main tree (the git **common** dir's parent), so a
-linked worktree does not mint a second bank.
+linked worktree does not mint a second bank. `retainSessions` is read but never
+obeyed here: it belongs to the official plugin, and this plugin only reports
+when that write-back has been turned back on.
 
 State lives in `~/.dsh/hindsight-digest/state.json`: one record per session with
 the last processed `seq`, the `bank` it writes to, and any `pending` batch. It is written atomically (tmp + rename); if it cannot
@@ -88,8 +97,10 @@ says so once.
 
 ## Behaviour
 
-* **Trigger** — `agent/turn-stopping` writes immediately; `agent/disposed`
-  flushes whatever is left before the session goes away.
+* **Trigger** — `agent/turn-stopping` writes immediately; `session/event` catches
+  `turn/end`, so a cancelled turn (which aborts before `turn-stopping`) still
+  lands; `agent/disposed` makes a last best-effort flush — the host does not
+  await a listener's promise, so a hard exit can still drop it.
 * **Incremental** — each session has a cursor; only `event.seq > cursor` is
   processed. A message inserted mid-turn has a larger seq and is therefore
   picked up by the same flush, never lost.
@@ -114,6 +125,29 @@ says so once.
   replay is the same request the server already dedupes.
 * **Never throws** — every hook path catches; a throwing `turn-stopping`
   listener would end the turn with an error.
+
+## Compatibility with the official plugin
+
+The official package keeps its own half mounted; this plugin replaces only its
+session write-back, which stays off while `retainSessions` resolves to `false`.
+Nine things have to keep holding for the pair to coexist:
+
+| # | contract | checked by |
+|---|---|---|
+| 1 | `retainSessions` resolves to `false` | `bin/compat.js` (config) |
+| 2 | the official write-back's two entry points still honour that switch | `bin/compat.js` (upstream) |
+| 3 | the shared file wins over the environment, and `harnesses.dsh` wins over both | `bin/compat.js` (config) |
+| 4 | both plugins resolve the same bank for the same directory | `bin/compat.js` (config) |
+| 5 | its session documents are `conversation:<sessionId>` — the id this plugin owns | `bin/compat.js` (upstream) |
+| 6 | its non-append write still sends no `update_mode` (a full rewrite) | `bin/compat.js` (upstream) |
+| 7 | DSH still declares `agent/turn-stopping`, `agent/disposed`, `Agent.session` | `bin/compat.js` (dsh) |
+| 8 | DSH still exposes `readEvents()` and publishes `session/event` | `bin/compat.js` (dsh) |
+| 9 | `engines.dsh` accepts the running release | `bin/compat.js` (declared) |
+
+Run `node bin/compat.js` after every DSH or upstream upgrade: it reads the
+installed packages and the resolved configuration, prints `OK` / `WARN` /
+`FAIL`, and exits non-zero on any `FAIL`. `--cwd`, `--upstream`, `--dsh` point
+it at another directory, package, or checkout; `--json` prints the rows.
 
 ## Write timing (写入时机)
 
@@ -198,4 +232,5 @@ want them gone.
    CLI can read them.
 6. A hot-loaded plugin really runs — installing it starts writing immediately.
 7. DSH 0.2.2-rc.1 has **no** `agent/session-start` event; the real edges are
-   `agent/created`, `agent/turn-stopping`, and `agent/disposed`.
+   `agent/created`, `agent/turn-stopping`, `agent/disposed`, and (for cancelled
+   turns) a `session/event` carrying `turn/end`.
