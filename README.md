@@ -126,11 +126,12 @@ says so once.
 * **Never throws** — every hook path catches; a throwing `turn-stopping`
   listener would end the turn with an error.
 
-## Compatibility with the official plugin
+## Compatibility with the official plugin and with DSH
 
 The official package keeps its own half mounted; this plugin replaces only its
 session write-back, which stays off while `retainSessions` resolves to `false`.
-Nine things have to keep holding for the pair to coexist:
+Eleven contracts have to keep holding for the pair to coexist and for the digest
+to see real turns:
 
 | # | contract | checked by |
 |---|---|---|
@@ -140,14 +141,32 @@ Nine things have to keep holding for the pair to coexist:
 | 4 | both plugins resolve the same bank for the same directory | `bin/compat.js` (config) |
 | 5 | its session documents are `conversation:<sessionId>` — the id this plugin owns | `bin/compat.js` (upstream) |
 | 6 | its non-append write still sends no `update_mode` (a full rewrite) | `bin/compat.js` (upstream) |
-| 7 | DSH still declares `agent/turn-stopping`, `agent/disposed`, `Agent.session` | `bin/compat.js` (dsh) |
-| 8 | DSH still exposes `readEvents()` and publishes `session/event` | `bin/compat.js` (dsh) |
-| 9 | `engines.dsh` accepts the running release | `bin/compat.js` (declared) |
+| 7 | DSH declares `agent/turn-stopping` / `agent/disposed` **and hands the listener its `agent`** | `bin/compat.js` (dsh) |
+| 8 | DSH exposes `Agent.session`, `readEvents()`, and publishes `session/event` as `(session, event)`, `turn/end` included | `bin/compat.js` (dsh) |
+| 9 | `Session.header` keeps `id`/`cwd`/`origin`, and `inheritedEventCount` still cuts the fork prefix | `bin/compat.js` (dsh) |
+| 10 | the digest's inputs keep their shape: `user/message` `source.kind`, text blocks, `ask_user_question` answers | `bin/compat.js` (dsh) |
+| 11 | `engines.dsh` accepts the running release | `bin/compat.js` (declared) |
 
 Run `node bin/compat.js` after every DSH or upstream upgrade: it reads the
 installed packages and the resolved configuration, prints `OK` / `WARN` /
 `FAIL`, and exits non-zero on any `FAIL`. `--cwd`, `--upstream`, `--dsh` point
 it at another directory, package, or checkout; `--json` prints the rows.
+
+### Supported DSH releases
+
+`engines.dsh` accepts `0.2.3-alpha.4` through `0.3.x`. The `0` in `0.4.0-0` is
+deliberate: a prerelease of the next minor line satisfies a plain `<0.4.0`, so
+without it the bundle would run on a release nothing has checked. A refused
+bundle is **skipped at composition, not degraded** — it does not write at all,
+and the launcher says:
+
+    dsh: skipping profile bundle "dsh-hindsight-digest": Error: Plugin ... is incompatible ...
+
+`dsh --profile <name> --dump-config` prints the same line without booting. A
+version exemption (`dsh plugin allow-version`) silences the refusal but accepts
+untested risk; widen the range instead, once `node bin/compat.js` is green on
+the new release. Either way the installed copy under the profile's
+`node_modules` does not change by itself — reinstall the package afterwards.
 
 ## Write timing (写入时机)
 
@@ -234,3 +253,8 @@ want them gone.
 7. DSH 0.2.2-rc.1 has **no** `agent/session-start` event; the real edges are
    `agent/created`, `agent/turn-stopping`, `agent/disposed`, and (for cancelled
    turns) a `session/event` carrying `turn/end`.
+8. A refused bundle is invisible in the UI — memory just stops. After a DSH
+   upgrade run `node bin/compat.js` and `dsh --profile <name> --dump-config`,
+   widen `engines.dsh` if the compatibility refuses the new release, and
+   reinstall the package: editing the manifest in a checkout does not update the
+   copy the profile loads.

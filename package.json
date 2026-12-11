@@ -1,6 +1,6 @@
 {
   "name": "dsh-hindsight-digest",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "description": "DSH plugin: append only the decision layer of each turn (user text, assistant text, ask exchanges) to a self-hosted Hindsight bank.",
   "type": "module",
@@ -16,7 +16,7 @@
   },
   "engines": {
     "node": ">=22",
-    "dsh": "^0.2.3-alpha.4"
+    "dsh": ">=0.2.3-alpha.4 <0.4.0-0"
   },
   "files": [
     "index.js",

@@ -240,13 +240,24 @@ record("config", "both plugins resolve the same bank", bankStatus,
     : `${ourBank} (ours) vs ${theirBank} (upstream)${overrideExists ? " — the ~/.dsh/hindsight-digest.json override explains it" : ""}`)
 
 // ---- dsh source probes ----------------------------------------------------
+// Every probe names one thing the plugin cannot survive losing: a missing
+// needle turns into FAIL — or WARN where only one input of the digest degrades
+// — on the next upgrade, instead of the plugin going quietly idle.
 const dshProbes = [
   ["agent/turn-stopping is declared", "packages/core/agent/src/runtime-types.ts", ["agent/turn-stopping"], FAIL],
   ["agent/disposed is declared", "packages/core/agent/src/runtime-types.ts", ["agent/disposed"], FAIL],
+  ["the dispatcher injects the listener's agent", "packages/core/agent/src/dispatch.ts", ["{ ...payload, agent }"], FAIL],
+  ["agent/disposed carries its agent", "packages/core/agent/src/index.ts", ["'agent/disposed', { agent: entry.agent }"], FAIL],
   ["Agent exposes .session", "packages/core/agent/src/runtime-types.ts", ["readonly session: Session"], FAIL],
   ["Session.readEvents() exists", "packages/core/session/src/session.ts", ["readEvents("], FAIL],
   ["Session.snapshotEvents() still exists", "packages/core/session/src/session.ts", ["snapshotEvents("], WARN],
-  ["session/event is published", "packages/core/session/src/index.ts", ["session/event"], FAIL],
+  ["Session.header keeps id, cwd, origin", "packages/core/session/src/types.ts", ["readonly id: SessionId", "readonly cwd?: string", "readonly origin?: SessionOrigin"], FAIL],
+  ["Session keeps inheritedEventCount", "packages/core/session/src/session.ts", ["readonly inheritedEventCount: SessionLogOffset"], FAIL],
+  ["session/event hands over (session, event)", "packages/core/session/src/index.ts", ["'session/event'(this: Scoped<Session>, session: Session, event: SessionEvent)"], FAIL],
+  ["turn/end is still a session event", "packages/core/session/src/known-event-types.ts", ["'turn/end',"], FAIL],
+  ["user/message still carries source.kind === 'user'", "packages/llm/llm/src/message.ts", ["user: { kind: 'user' }"], FAIL],
+  ["text blocks are still {type:'text', text}", "packages/llm/llm/src/types.ts", ["'text': TextBlock"], FAIL],
+  ["ask_user_question still answers id/selected/custom", "packages/interaction/tool-ask-user/src/index.ts", ["name: 'ask_user_question'", "selected: [...answer.selected]"], WARN],
   ["compatibility check includes prereleases", "packages/boot/app-boot/src/plugin-compatibility.ts", ["includePrerelease"], WARN],
 ]
 for (const [name, relative, needles, missingStatus] of dshProbes) {
