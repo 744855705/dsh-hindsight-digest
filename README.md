@@ -165,8 +165,19 @@ and the launcher says:
 `dsh --profile <name> --dump-config` prints the same line without booting. A
 version exemption (`dsh plugin allow-version`) silences the refusal but accepts
 untested risk; widen the range instead, once `node bin/compat.js` is green on
-the new release. Either way the installed copy under the profile's
-`node_modules` does not change by itself — reinstall the package afterwards.
+the new release.
+
+Either way the installed copy under the profile's `node_modules` does not change
+by itself, and `add` does not move an already-pinned git dependency (pnpm says
+`Lockfile is up to date, resolution step is skipped` and keeps the old commit).
+Re-resolve it explicitly:
+
+```sh
+dsh plugin --profile <name> update dsh-hindsight-digest
+```
+
+Then restart DSH: the bundle list is read at boot, so a hot patch reload does not
+mount the new row.
 
 ## Write timing (写入时机)
 
