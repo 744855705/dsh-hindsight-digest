@@ -162,6 +162,27 @@ await test("session predating boot is never backfilled", async () => {
   equal(state.sessions["session-old"].skippedBackfill, true, "skippedBackfill flag")
 })
 
+await test("a turn typed after boot is written even when the session opened before it", async () => {
+  const { home, cwd } = makeHome()
+  const mod = await freshModule(home)
+  // The session's opening events can land milliseconds before the plugin module
+  // is evaluated while the turn itself arrives after it. Only the history is
+  // skipped; the turn is input this process saw and has to reach the bank.
+  const live = Date.now() + 50
+  const events = [
+    { type: "permission/preset", seq: 0, time: BOOT - HOUR, data: {} },
+    userEvent(1, "重启之后说的第一句", live),
+    assistantEvent(2, "记下了。", live + 10),
+  ]
+  const calls = stubFetch(() => jsonResponse(200))
+  await mod.flush(fakeAgent({ id: "session-resumed", cwd, events }))
+  equal(calls.length, 1, "HTTP calls")
+  check(calls[0].body.items[0].content.includes("重启之后说的第一句"), "post-boot user text written")
+  const state = JSON.parse(readFileSync(path.join(home, "hindsight-digest", "state.json"), "utf8"))
+  equal(state.sessions["session-resumed"].seq, 2, "cursor")
+  equal(state.sessions["session-resumed"].skippedBackfill, true, "skipped history is still flagged")
+})
+
 await test("new session appends one decision-layer document", async () => {
   const { home, cwd } = makeHome()
   const mod = await freshModule(home)

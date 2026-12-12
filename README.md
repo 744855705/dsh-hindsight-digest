@@ -104,9 +104,13 @@ says so once.
 * **Incremental** — each session has a cursor; only `event.seq > cursor` is
   processed. A message inserted mid-turn has a larger seq and is therefore
   picked up by the same flush, never lost.
-* **No backfill** — a session whose first event predates this process
-  (`BOOT_AT`) is skipped to its last seq on first sight. A session created after
-  boot starts from the beginning.
+* **No backfill** — on first sight of a session the cursor stops at its last
+  event that predates this process (`BOOT_AT`): history is never written, but a
+  turn that arrived after boot still is. A session created after boot starts
+  from the beginning. Skipping to the session's end instead would drop the first
+  turn of any session with no state record — a resumed session, a record pruned
+  by the 200-session cap or lost with the state file, and the session whose
+  opening events land a moment before this plugin is loaded.
 * **Subagents are skipped** — `session.header.origin === "subagent"` is the
   parent's tool behaviour, not user conversation.
 * **Tool-only turns cost nothing** — no user text in the batch means no request;

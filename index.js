@@ -533,21 +533,29 @@ export async function flushSession(target) {
   const branch = branchFor(cwd)
 
   const sessions = loadState().sessions
-  const maxSeq = own[own.length - 1].seq
   let record = sessions[sessionId]
   if (!record || typeof record.seq !== "number") {
-    const firstTime = typeof own[0].time === "number" ? own[0].time : BOOT_AT
-    const preexisting = firstTime < BOOT_AT
+    // First sight of this session in this process. What it already held when
+    // the process started is history and is never backfilled; what arrived
+    // after that is input this process saw, so the cursor stops at the last
+    // pre-boot event instead of jumping to the end. Jumping to the end dropped
+    // the first turn of every session with no record yet — a resumed session,
+    // a pruned or lost state file, and the session whose opening events landed
+    // a moment before this module was evaluated while the user's turn came
+    // after it.
+    let cursor = inherited - 1
+    for (const event of own) {
+      if (typeof event.time === "number" && event.time < BOOT_AT && event.seq > cursor) cursor = event.seq
+    }
     record = sessions[sessionId] = {
-      seq: preexisting ? maxSeq : inherited - 1,
+      seq: cursor,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       writes: 0,
       bank,
     }
-    if (preexisting) record.skippedBackfill = true
+    if (cursor >= inherited) record.skippedBackfill = true
     saveState()
-    if (preexisting) return
   }
 
   // The bank is kept on the record so a failed write can be replayed from
