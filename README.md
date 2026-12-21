@@ -65,8 +65,9 @@ read per turn, so a restart is never needed for config changes.
 
 ## Configure
 
-Resolution order, later wins key by key — the first three are exactly what the
-official plugin resolves, so both halves read one configuration:
+Resolution order, later wins key by key — exactly what the official plugin
+resolves, so both halves read one configuration (there is no plugin-private
+config file):
 
 1. the environment — `HINDSIGHT_API_URL`, `HINDSIGHT_API_TOKEN`,
    `HINDSIGHT_BANK_ID`, `HINDSIGHT_BANK_ID_TEMPLATE`, `HINDSIGHT_DYNAMIC_BANK_ID`,
@@ -74,19 +75,18 @@ official plugin resolves, so both halves read one configuration:
    `HINDSIGHT_DISABLED`, `HINDSIGHT_RETAIN_SESSIONS`
 2. `$HINDSIGHT_CONFIG`, default `~/.hindsight/coding-agent.json` — shared with
    every Hindsight coding agent; its `harnesses.dsh` layer wins over its top level
-3. `~/.dsh/hindsight-digest.json` — this plugin only
 
 | key | meaning |
 |---|---|
-| `apiUrl` | Hindsight server root, e.g. `http://host:39197` |
+| `apiUrl` | Hindsight server root, e.g. `http://host:39197`; when missing the official cloud URL is used |
 | `apiToken` | bearer token (never logged, never placed in argv) |
 | `bankId` | pin one bank, overriding the template (unless `dynamicBankId: true`) |
-| `bankIdTemplate` | default `dsh::{gitProject}`; placeholders match the official plugin — `{gitProject}` `{project}` `{harness}` `{channel}` `{user}`, and an unknown name becomes `unknown` |
+| `bankIdTemplate` | default `coding-agent::{gitProject}` (the official default); placeholders match the official plugin — `{gitProject}` `{project}` `{harness}` `{channel}` `{user}`, and an unknown name becomes `unknown` |
 | `resolveWorktrees` | `false` keeps `{gitProject}` at the plain directory name |
 | `optInOnly` | `true` runs the official opt-in whitelist: anything outside `optInPaths` / `mapPathToBank` is inert — no upload, no bank creation; default `false` |
 | `optInPaths` | directory prefixes approved under `optInOnly`; `~` is expanded, prefixes match on path boundaries, and each linked worktree follows its main checkout when `resolveWorktrees` is on. Comma-separated in `HINDSIGHT_OPT_IN_PATHS` |
 | `mapPathToBank` | absolute path prefix → bank id; a mapping counts as opted in under `optInOnly`, overrides `bankId`/the template, and the longest prefix wins |
-| `dynamicBankId` | `true` renders the template even when `bankId` is set |
+| `dynamicBankId` | `true` renders the template even when `bankId` is set; `false` without `bankId` uses the official static default `coding` |
 | `disabled` | `true` writes nothing |
 
 A worktree folds onto its main tree (the git **common** dir's parent), so a
@@ -105,9 +105,9 @@ bank and sends no upload or bank-creation request. The session cursor still
 advances past skipped turns and any failed pending batch is dropped, so a
 directory added to the whitelist later never backfills turns produced while it
 was outside. Pending replays check each record's `cwd`; older records without
-one are skipped while `optInOnly` is on (fail closed). These keys plus the
-worktree folding used by the whitelist/mapping are read only from the official
-layers: `~/.dsh/hindsight-digest.json` cannot loosen or rewrite them.
+one are skipped while `optInOnly` is on (fail closed). These keys, bank defaults
+and the worktree folding used by the whitelist/mapping are read only from the
+official layers; there is no plugin-private config file.
 
 State lives in `~/.dsh/hindsight-digest/state.json`: one record per session with
 the last processed `seq`, `cwd`, the `bank` it writes to, and any `pending` batch. It is written atomically (tmp + rename); if it cannot
@@ -153,7 +153,7 @@ says so once.
 
 The official package keeps its own half mounted; this plugin replaces only its
 session write-back, which stays off while `retainSessions` resolves to `false`.
-Twelve contracts have to keep holding for the pair to coexist and for the digest
+Thirteen contracts have to keep holding for the pair to coexist and for the digest
 to see real turns:
 
 | # | contract | checked by |
@@ -170,6 +170,7 @@ to see real turns:
 | 10 | the digest's inputs keep their shape: `user/message` `source.kind`, text blocks, `ask_user_question` answers | `bin/compat.js` (dsh) |
 | 11 | `engines.dsh` accepts the running release | `bin/compat.js` (declared) |
 | 12 | the official opt-in gate (`isOptedIn` / `optInPaths` / `mapPathToBank`) and `HINDSIGHT_OPT_IN_*` still exist upstream; both readers agree on the resolved opt-in keys | `bin/compat.js` (upstream, config) |
+| 13 | bank defaults (`coding-agent::{gitProject}`, static `coding`), the `dynamicBankId` fallback and bank derivation match upstream | `bin/compat.js` (upstream, config) |
 
 Run `node bin/compat.js` after every DSH or upstream upgrade: it reads the
 installed packages and the resolved configuration, prints `OK` / `WARN` /

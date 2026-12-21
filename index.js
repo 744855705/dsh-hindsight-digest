@@ -30,7 +30,7 @@ import os from "node:os"
 import path from "node:path"
 
 import { extractDigest } from "./src/digest.js"
-import { isOptedIn, mappedBank, readOfficialConfig } from "./src/official-gate.js"
+import { BankResolutionError, deriveBankId, isOptedIn, readOfficialConfig, resolveOfficialConfig } from "./src/official-gate.js"
 
 export const name = "hindsight-digest"
 
@@ -38,7 +38,6 @@ export const name = "hindsight-digest"
 const BOOT_AT = Date.now()
 
 const HARNESS = "dsh"
-const DEFAULT_BANK_TEMPLATE = "dsh::{gitProject}"
 const RETAIN_TAGS = ["source:conversation", "harness:dsh"]
 const REQUEST_TIMEOUT_MS = 5000
 const STATE_VERSION = 2
@@ -46,12 +45,11 @@ const MAX_STATE_SESSIONS = 200
 
 /**
  * Environment names still read directly here. Every other setting — including
- * the opt-in whitelist — goes through the official resolver copied into
- * `src/official-gate.js`, so both plugins read the same shared config.
+ * the opt-in whitelist and bank defaults — goes through the official resolver
+ * copied into `src/official-gate.js`, so both plugins read the same shared
+ * config and resolve missing values identically.
  */
 const CONFIG_ENV = "HINDSIGHT_CONFIG"
-const CHANNEL_ENV = "HINDSIGHT_CHANNEL_ID"
-const USER_ENV = "HINDSIGHT_USER_ID"
 
 // ---------------------------------------------------------------------------
 // paths
@@ -67,10 +65,6 @@ function homeDir() {
 
 function stateFile() {
   return path.join(dshHome(), "hindsight-digest", "state.json")
-}
-
-function overrideConfigFile() {
-  return path.join(dshHome(), "hindsight-digest.json")
 }
 
 function sharedConfigFile() {
@@ -134,133 +128,36 @@ export function upstreamConfig() {
 }
 
 /**
- * Resolve the effective configuration.
- *
- * The official plugin's view (`upstreamConfig`) comes first, then this plugin's
- * own `~/.dsh/hindsight-digest.json` overrides it key by key. Everything is
- * re-read on every turn so a fix takes effect without a restart (the host keeps
- * no copy of these files).
+ * Resolve the effective configuration exactly as the official plugin does.
+ * There is no plugin-private config file: env, the shared file and its
+ * `harnesses.dsh` layer are the only inputs, and every default comes from the
+ * copy of the official resolver in `src/official-gate.js`. Everything is
+ * re-read on every turn so a fix takes effect without a restart.
  */
 export function resolveConfig() {
-  const upstream = upstreamConfig()
-  const override = readJsonFile(overrideConfigFile()) ?? {}
-  const merged = { ...upstream, ...override }
-  noteObsoleteInterval(merged)
-  const apiUrl = typeof merged.apiUrl === "string" ? merged.apiUrl.trim().replace(/\/+$/, "") : ""
-  const apiToken = typeof merged.apiToken === "string" ? merged.apiToken.trim() : ""
-  const template = typeof merged.bankIdTemplate === "string" && merged.bankIdTemplate.trim()
-    ? merged.bankIdTemplate.trim()
-    : DEFAULT_BANK_TEMPLATE
-  const fixedBank = typeof merged.bankId === "string" && merged.bankId.trim() ? merged.bankId.trim() : ""
+  const raw = upstreamConfig()
+  noteObsoleteInterval(raw)
+  const resolved = resolveOfficialConfig(raw)
   return {
-    apiUrl,
-    apiToken,
-    template,
-    fixedBank,
-    // Same resolution as upstream's resolveConfig, read ONLY from the official
-    // layers: a plugin-private override file must not be able to loosen or
-    // rewrite the whitelist.
-    optInOnly: upstream.optInOnly ?? false,
-    optInPaths: Array.isArray(upstream.optInPaths)
-      ? upstream.optInPaths.filter((entry) => typeof entry === "string" && entry.trim() !== "")
-      : [],
-    mapPathToBank: upstream.mapPathToBank,
-    // The worktree folding used by the whitelist/mapping stays the official
-    // value; `resolveWorktrees` above keeps the legacy plugin-override meaning
-    // for this plugin's own bank naming.
-    upstreamResolveWorktrees: upstream.resolveWorktrees,
-    // `dynamicBankId: true` means "ignore bankId and render the template".
-    dynamic: merged.dynamicBankId === true,
-    // `false` keeps `{gitProject}` at the plain directory name, as upstream does.
-    resolveWorktrees: merged.resolveWorktrees !== false,
-    disabled: merged.disabled === true,
-    // Observed, never obeyed: the official plugin owns its session write-back,
-    // and `flushSession` only reports when that switch has been turned back on.
-    upstreamRetainSessions: merged.retainSessions === true,
+    ...resolved,
+    apiUrl: typeof resolved.apiUrl === "string" ? resolved.apiUrl.trim().replace(/\/+$/, "") : "",
+    apiToken: typeof resolved.apiToken === "string" ? resolved.apiToken.trim() : "",
   }
 }
 
 // ---------------------------------------------------------------------------
-// bank naming
+// bank naming — identical to the official plugin's deriveBankId
 // ---------------------------------------------------------------------------
-
-const projectNameCache = new Map()
-
-function gitRootFor(cwd) {
-  const options = { cwd, encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }
-  try {
-    const commonDir = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], options).trim()
-    // `<root>/.git` for a normal checkout, `<main>/.git` for a linked worktree:
-    // both cases fold a worktree onto the main tree.
-    if (commonDir && path.basename(commonDir) === ".git") return path.dirname(commonDir)
-  } catch {
-    /* fall through to --show-toplevel, then to the directory name */
-  }
-  try {
-    const top = execFileSync("git", ["rev-parse", "--show-toplevel"], options).trim()
-    if (top) return top
-  } catch {
-    /* not a repository: the brief's fallback is the directory name */
-  }
-  return undefined
-}
-
-/**
- * `{gitProject}` — git work-tree root basename, else the directory basename.
- * `foldWorktrees: false` keeps the plain directory name, which is what the
- * official plugin's `resolveWorktrees: false` resolves to.
- */
-export function projectName(cwd, foldWorktrees = true) {
-  const directory = path.resolve(cwd || process.cwd())
-  const key = `${foldWorktrees ? "fold" : "dir"}\u0000${directory}`
-  const cached = projectNameCache.get(key)
-  if (cached !== undefined) return cached
-  const root = foldWorktrees ? gitRootFor(directory) : undefined
-  const resolved = path.basename(root || directory) || "workspace"
-  projectNameCache.set(key, resolved)
-  return resolved
-}
-
-const unknownPlaceholders = new Set()
-
-/**
- * Fill `{name}` placeholders the way the official plugin's `applyTemplate`
- * does, including its `unknown` for a name it cannot resolve — otherwise the two
- * plugins would mint different bank ids from the same template.
- */
-export function applyTemplate(template, resolvers) {
-  return String(template).replace(/\{([A-Za-z0-9_]+)\}/g, (match, name) => {
-    const resolve = resolvers[name]
-    if (typeof resolve === "function") return String(resolve())
-    if (!unknownPlaceholders.has(name)) {
-      unknownPlaceholders.add(name)
-      logWarn(`bankIdTemplate placeholder {${name}} is unknown; using "unknown" (valid: ${Object.keys(resolvers).sort().join(", ")})`)
-    }
-    return "unknown"
-  })
-}
 
 export function bankFor(cwd, config) {
-  const directory = path.resolve(cwd || process.cwd())
-  const mapped = mappedBank(gateConfig(config), directory)
-  if (mapped) return mapped
-  if (!config.dynamic && config.fixedBank) return config.fixedBank
-  return applyTemplate(config.template, {
-    harness: () => HARNESS,
-    project: () => path.basename(directory) || "workspace",
-    gitProject: () => projectName(directory, config.resolveWorktrees !== false),
-    channel: () => process.env[CHANNEL_ENV] || "default",
-    user: () => process.env[USER_ENV] || "anonymous",
-  })
-}
-
-/** The official config view for whitelist and path-to-bank mapping. */
-function gateConfig(config) {
-  return {
-    optInOnly: config.optInOnly,
-    optInPaths: config.optInPaths,
-    mapPathToBank: config.mapPathToBank,
-    resolveWorktrees: config.upstreamResolveWorktrees,
+  try {
+    return deriveBankId(config, cwd || process.cwd(), HARNESS)
+  } catch (error) {
+    if (error instanceof BankResolutionError) {
+      logWarn(`bank unresolved: skipping (${error.message})`)
+      return undefined
+    }
+    throw error
   }
 }
 
@@ -500,7 +397,7 @@ function warnUpstreamRetain() {
 export async function flushSession(target) {
   const config = resolveConfig()
   if (config.disabled || !config.apiUrl || !config.apiToken) return
-  if (config.upstreamRetainSessions) warnUpstreamRetain()
+  if (config.retainSessions) warnUpstreamRetain()
 
   const session = sessionOf(target)
   const sessionId = session?.header?.id
@@ -551,7 +448,7 @@ export async function flushSession(target) {
   // or request: outside the whitelist nothing may be uploaded or created. The
   // cursor still advances and a pending batch is dropped, so a directory added
   // to optInPaths later never backfills turns produced while it was outside.
-  if (!isOptedIn(gateConfig(config), cwd)) {
+  if (!isOptedIn(config, cwd)) {
     for (const event of own) {
       if (event.seq > record.seq) record.seq = event.seq
     }
@@ -636,7 +533,7 @@ export async function replayOrphans(currentSessionId) {
         continue
       }
       const cwd = typeof record.cwd === "string" && record.cwd ? record.cwd : undefined
-      if (cwd ? !isOptedIn(gateConfig(config), cwd) : config.optInOnly) {
+      if (cwd ? !isOptedIn(config, cwd) : config.optInOnly) {
         if (!cwd && !orphanCwdWarned) {
           orphanCwdWarned = true
           logWarn(`skipping pending write for ${sessionId}: no cwd recorded and optInOnly is on`)

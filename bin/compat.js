@@ -250,6 +250,8 @@ const upstreamProbes = [
   ["opt-in gate still reads optInPaths and mapPathToBank", ["function isOptedIn(", "config2.optInPaths", "mapPathToBank"]],
   ["HINDSIGHT_OPT_IN_ONLY is still read", ["HINDSIGHT_OPT_IN_ONLY"]],
   ["HINDSIGHT_OPT_IN_PATHS is still read", ["HINDSIGHT_OPT_IN_PATHS"]],
+  ["default bank template is still coding-agent::{gitProject}", ["DEFAULT_BANK_NAME = \"coding\"", "DEFAULT_TEMPLATE = \"coding-agent::{gitProject}\""]],
+  ["bank derivation still uses dynamicBankId ?? !bankId and falls back to coding", ["config2.dynamicBankId ?? !config2.bankId", "config2.bankId || DEFAULT_BANK_NAME"]],
 ]
 for (const [name, needles] of upstreamProbes) {
   if (upstreamDist === undefined) {
@@ -283,23 +285,21 @@ const ourOptIn = {
 }
 record("config", "resolved opt-in keys match upstream", JSON.stringify(ourOptIn) === JSON.stringify(upstreamOptIn) ? OK : FAIL,
   JSON.stringify(ourOptIn) === JSON.stringify(upstreamOptIn) ? "optInOnly / optInPaths / mapPathToBank" : `ours=${JSON.stringify(ourOptIn)} upstream=${JSON.stringify(upstreamOptIn)}`)
-record("config", "official session write-back is off", config.upstreamRetainSessions ? FAIL : OK,
-  config.upstreamRetainSessions
+record("config", "official session write-back is off", config.retainSessions ? FAIL : OK,
+  config.retainSessions
     ? "retainSessions resolves true — both plugins will append to the same conversation:<id> document"
     : "retainSessions resolves false, so this plugin owns conversation:<id>")
 record("config", "server", config.apiUrl ? OK : WARN,
   `${config.apiUrl || "not configured"}${config.apiToken ? "" : "  (no apiToken)"}`)
 
 // ---- bank agreement -------------------------------------------------------
-const overridePath = path.join(dshHome(), "hindsight-digest.json")
-const overrideExists = existsSync(overridePath)
 const ourBank = bankFor(options.cwd, config)
 const theirBank = upstreamBankFor(options.cwd, theirs)
-const bankStatus = ourBank === theirBank ? OK : overrideExists ? WARN : FAIL
+const bankStatus = ourBank === theirBank ? OK : FAIL
 record("config", "both plugins resolve the same bank", bankStatus,
   ourBank === theirBank
     ? ourBank
-    : `${ourBank} (ours) vs ${theirBank} (upstream)${overrideExists ? " — the ~/.dsh/hindsight-digest.json override explains it" : ""}`)
+    : `${ourBank} (ours) vs ${theirBank} (upstream)`)
 
 // ---- dsh source probes ----------------------------------------------------
 // Every probe names one thing the plugin cannot survive losing: a missing

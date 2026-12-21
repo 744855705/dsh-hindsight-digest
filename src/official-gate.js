@@ -200,6 +200,87 @@ export function mappedBank(config2, directory, sessionRoot) {
   return lookupDirectories(config2, directory, sessionRoot).map((candidate) => mapLookup(pathMap, candidate)).find((bank) => bank !== void 0);
 }
 
+// src/core/template.ts
+var PLACEHOLDER = /\{([a-zA-Z_]+)\}/g;
+function applyTemplate(template, resolvers, what) {
+  return template.replace(PLACEHOLDER, (_, name2) => {
+    const resolve4 = resolvers[name2];
+    if (!resolve4) {
+      console.error(
+        `hindsight: unknown ${what} placeholder "{${name2}}" \u2014 valid: ` + Object.keys(resolvers).sort().map((k) => `{${k}}`).join(", ")
+      );
+      return "unknown";
+    }
+    return resolve4();
+  });
+}
+
+// src/core/bank.ts
+var DEFAULT_BANK_NAME = "coding";
+var DEFAULT_TEMPLATE = "coding-agent::{gitProject}";
+var BankResolutionError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "BankResolutionError";
+  }
+};
+function projectNameOf(directory, sessionRoot) {
+  return gitProjectName(directory, true, sessionRoot);
+}
+function dirName(directory) {
+  return directory && basename(directory) || "unknown";
+}
+function gitProjectName(directory, resolveWorktrees, sessionRoot = "") {
+  if (resolveWorktrees) {
+    const projectRoot = mainWorktreeRoot(directory, sessionRoot);
+    if (projectRoot.status === "resolved") return basename(projectRoot.root);
+    if (projectRoot.status === "failed") {
+      throw new BankResolutionError(
+        `git probe failed for ${directory} (${projectRoot.reason}) \u2014 refusing to guess a bank id`
+      );
+    }
+  }
+  return dirName(sessionRoot || directory);
+}
+export function deriveBankId(config2, directory, harness = "coding", sessionRoot) {
+  const mapped = mappedBank(config2, directory, sessionRoot);
+  if (mapped) return mapped;
+  const dynamic = config2.dynamicBankId ?? !config2.bankId;
+  if (!dynamic) return config2.bankId || DEFAULT_BANK_NAME;
+  const resolvers = {
+    harness: () => harness,
+    project: () => dirName(directory),
+    gitProject: () => gitProjectName(directory, config2.resolveWorktrees ?? true, sessionRoot),
+    channel: () => process.env.HINDSIGHT_CHANNEL_ID || "default",
+    user: () => process.env.HINDSIGHT_USER_ID || "anonymous"
+  };
+  return applyTemplate(config2.bankIdTemplate || DEFAULT_TEMPLATE, resolvers, "bankIdTemplate");
+}
+export { BankResolutionError };
+
+// src/core/config.ts (the fields this plugin reads, resolved exactly as upstream)
+var CLOUD_URL = "https://api.hindsight.vectorize.io";
+var DEFAULT_DAEMON_PORT = 9077;
+export function resolveOfficialConfig(raw = {}) {
+  const serverMode = ["cloud", "self-hosted", "daemon"].includes(raw.serverMode) ? raw.serverMode : "cloud";
+  const apiPort = raw.apiPort || DEFAULT_DAEMON_PORT;
+  return {
+    serverMode,
+    apiUrl: serverMode === "daemon" ? `http://127.0.0.1:${apiPort}` : raw.apiUrl ?? CLOUD_URL,
+    apiToken: raw.apiToken || void 0,
+    apiPort,
+    bankId: raw.bankId,
+    dynamicBankId: raw.dynamicBankId,
+    bankIdTemplate: raw.bankIdTemplate,
+    mapPathToBank: raw.mapPathToBank,
+    resolveWorktrees: raw.resolveWorktrees,
+    optInOnly: raw.optInOnly ?? false,
+    optInPaths: Array.isArray(raw.optInPaths) ? raw.optInPaths.filter((p) => typeof p === "string" && p.trim() !== "") : [],
+    disabled: raw.disabled ?? false,
+    retainSessions: raw.retainSessions ?? true
+  };
+}
+
 function readRaw(path) {
   try {
     return JSON.parse(readFileSync3(path, "utf8"));

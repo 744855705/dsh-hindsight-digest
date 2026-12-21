@@ -60,18 +60,26 @@ function makeHome() {
   const cwd = mkdtempSync(path.join(tmpdir(), "digest-cwd-"))
   // Isolate every case from the real ~/.hindsight/coding-agent.json: the
   // official file is now part of this plugin's config resolution too.
-  writeFileSync(path.join(home, "official-config.json"), "{}")
   process.env.HINDSIGHT_CONFIG = path.join(home, "official-config.json")
-  writeFileSync(path.join(home, "hindsight-digest.json"), JSON.stringify({
+  writeOfficialConfig(home, {
     apiUrl: "http://digest.invalid:39197",
     apiToken: "test-token-000000000000",
     bankIdTemplate: "dsh::{gitProject}",
-  }))
+    retainSessions: false,
+  })
   return { home, cwd }
 }
 
+function officialConfigPath(home) {
+  return path.join(home, "official-config.json")
+}
+
+function readOfficialConfig(home) {
+  return JSON.parse(readFileSync(officialConfigPath(home), "utf8"))
+}
+
 function writeOfficialConfig(home, config) {
-  writeFileSync(path.join(home, "official-config.json"), JSON.stringify(config))
+  writeFileSync(officialConfigPath(home), JSON.stringify(config))
 }
 
 function readState(home) {
@@ -470,12 +478,10 @@ await test("apply() flushes a turn/end that no turn-stopping saw", async () => {
 
 await test("bankIdTemplate fills every placeholder the official plugin knows", async () => {
   const { home, cwd } = makeHome()
-  const override = path.join(home, "hindsight-digest.json")
-  writeFileSync(override, JSON.stringify({
-    apiUrl: "http://digest.invalid:39197",
-    apiToken: "test-token-000000000000",
+  writeOfficialConfig(home, {
+    ...readOfficialConfig(home),
     bankIdTemplate: "dsh::{project}|{gitProject}|{harness}|{channel}|{user}|{nope}",
-  }))
+  })
   delete process.env.HINDSIGHT_CHANNEL_ID
   delete process.env.HINDSIGHT_USER_ID
   const mod = await freshModule(home)
@@ -489,8 +495,6 @@ await test("bankIdTemplate fills every placeholder the official plugin knows", a
 
 await test("the environment supplies the server when the config files do not", async () => {
   const { home, cwd } = makeHome()
-  const override = path.join(home, "hindsight-digest.json")
-  writeFileSync(override, JSON.stringify({ bankIdTemplate: "dsh::{gitProject}" }))
   const upstream = path.join(home, "upstream.json")
   writeFileSync(upstream, "{}")
   process.env.HINDSIGHT_CONFIG = upstream
@@ -511,8 +515,6 @@ await test("the environment supplies the server when the config files do not", a
 
 await test("the shared file wins over the environment, as it does upstream", async () => {
   const { home, cwd } = makeHome()
-  const override = path.join(home, "hindsight-digest.json")
-  writeFileSync(override, JSON.stringify({ bankIdTemplate: "dsh::{gitProject}" }))
   const upstream = path.join(home, "upstream.json")
   writeFileSync(upstream, JSON.stringify({ apiUrl: "http://file.invalid:39197" }))
   process.env.HINDSIGHT_CONFIG = upstream
@@ -539,16 +541,14 @@ await test("resolveWorktrees: false keeps the plain directory name", async () =>
   execFileSync("git", ["init", "-q", repo], { stdio: "ignore" })
   const mod = await freshModule(home)
   equal(mod.bankFor(sub, mod.resolveConfig()), `dsh::${path.basename(repo)}`, "worktree folded by default")
-  const override = path.join(home, "hindsight-digest.json")
-  const base = JSON.parse(readFileSync(override, "utf8"))
-  writeFileSync(override, JSON.stringify({ ...base, resolveWorktrees: false }))
+  writeOfficialConfig(home, { ...readOfficialConfig(home), resolveWorktrees: false })
   equal(mod.bankFor(sub, mod.resolveConfig()), "dsh::pkg", "plain directory name when folding is off")
 })
 
 await test("a re-enabled official write-back is reported once", async () => {
   const { home, cwd } = makeHome()
   const upstream = path.join(home, "upstream.json")
-  writeFileSync(upstream, JSON.stringify({ retainSessions: true }))
+  writeFileSync(upstream, JSON.stringify({ ...readOfficialConfig(home), retainSessions: true }))
   process.env.HINDSIGHT_CONFIG = upstream
   try {
     const mod = await freshModule(home)
@@ -648,9 +648,7 @@ await test("agent/disposed writes the tail that arrived after the last boundary"
 
 await test("flushIntervalMinutes is ignored with a single warning", async () => {
   const { home } = makeHome()
-  const override = path.join(home, "hindsight-digest.json")
-  const base = JSON.parse(readFileSync(override, "utf8"))
-  writeFileSync(override, JSON.stringify({ ...base, flushIntervalMinutes: 5 }))
+  writeOfficialConfig(home, { ...readOfficialConfig(home), flushIntervalMinutes: 5 })
   const mod = await freshModule(home)
   captureLogs()
   equal(mod.resolveConfig().flushIntervalMinutes, undefined, "the knob is gone")
@@ -761,7 +759,7 @@ await test("startup replays a pending left by the previous process", async () =>
 
 await test("optInOnly uploads inside optInPaths and stays inert outside", async () => {
   const { home, cwd } = makeHome()
-  writeOfficialConfig(home, { optInOnly: true, optInPaths: [cwd] })
+  writeOfficialConfig(home, { ...readOfficialConfig(home), optInOnly: true, optInPaths: [cwd] })
   const outside = mkdtempSync(path.join(tmpdir(), "digest-outside-"))
   const mod = await freshModule(home)
   const calls = stubFetch(() => jsonResponse(200))
@@ -785,7 +783,7 @@ await test("optInPaths matches prefixes on directory boundaries only", async () 
   const child = path.join(allowed, "sub")
   mkdirSync(child, { recursive: true })
   mkdirSync(sibling, { recursive: true })
-  writeOfficialConfig(home, { optInOnly: true, optInPaths: [allowed] })
+  writeOfficialConfig(home, { ...readOfficialConfig(home), optInOnly: true, optInPaths: [allowed] })
   const mod = await freshModule(home)
   const calls = stubFetch(() => jsonResponse(200))
   await mod.flush(fakeAgent({ id: "session-child", cwd: child, events: [userEvent(0, "子目录"), assistantEvent(1, "回答")] }))
@@ -833,6 +831,7 @@ await test("harnesses.dsh layer wins over the shared file for the whitelist", as
   const { home, cwd } = makeHome()
   const outside = mkdtempSync(path.join(tmpdir(), "digest-harness-out-"))
   writeOfficialConfig(home, {
+    ...readOfficialConfig(home),
     optInOnly: true,
     optInPaths: [outside],
     harnesses: { dsh: { optInOnly: true, optInPaths: [cwd] } },
@@ -845,13 +844,17 @@ await test("harnesses.dsh layer wins over the shared file for the whitelist", as
   equal(calls.length, 1, "the top-level list does not approve outside")
 })
 
-await test("the private override file cannot loosen the official whitelist", async () => {
+await test("a private override file is ignored entirely", async () => {
   const { home, cwd } = makeHome()
   const outside = mkdtempSync(path.join(tmpdir(), "digest-private-out-"))
-  writeOfficialConfig(home, { optInOnly: true, optInPaths: [cwd] })
+  writeOfficialConfig(home, { ...readOfficialConfig(home), optInOnly: true, optInPaths: [cwd] })
   const override = path.join(home, "hindsight-digest.json")
-  const base = JSON.parse(readFileSync(override, "utf8"))
-  writeFileSync(override, JSON.stringify({ ...base, optInOnly: false, optInPaths: [outside] }))
+  writeFileSync(override, JSON.stringify({
+    apiUrl: "http://private.invalid:39197",
+    apiToken: "private-token-000000000000",
+    optInOnly: false,
+    optInPaths: [outside],
+  }))
   const mod = await freshModule(home)
   const config = mod.resolveConfig()
   equal(config.optInOnly, true, "resolved optInOnly comes from the official config")
@@ -859,8 +862,27 @@ await test("the private override file cannot loosen the official whitelist", asy
   const calls = stubFetch(() => jsonResponse(200))
   await mod.flush(fakeAgent({ id: "session-private-in", cwd, events: [userEvent(0, "官方白名单内"), assistantEvent(1, "回答")] }))
   equal(calls.length, 1, "the official whitelist still approves cwd")
+  check(String(calls[0].url).startsWith("http://digest.invalid:39197/"), "the private file cannot change the server")
   await mod.flush(fakeAgent({ id: "session-private-out", cwd: outside, events: [userEvent(0, "私有覆盖想放行"), assistantEvent(1, "回答")] }))
-  equal(calls.length, 1, "the private override cannot approve outside or disable optInOnly")
+  equal(calls.length, 1, "the private file cannot approve outside or disable optInOnly")
+})
+
+await test("missing bank settings follow the official defaults", async () => {
+  const { home, cwd } = makeHome()
+  const base = readOfficialConfig(home)
+  delete base.bankIdTemplate
+  writeOfficialConfig(home, base)
+  const mod = await freshModule(home)
+  const calls = stubFetch(() => jsonResponse(200))
+  await mod.flush(fakeAgent({ id: "session-official-default", cwd, events: [userEvent(0, "默认模板"), assistantEvent(1, "回答")] }))
+  equal(calls.length, 1, "one write")
+  const expected = `coding-agent::${path.basename(cwd)}`
+  equal(calls[0].url, `http://digest.invalid:39197/v1/default/banks/${encodeURIComponent(expected)}/memories`, "official default template")
+
+  writeOfficialConfig(home, { ...base, dynamicBankId: false })
+  equal(mod.bankFor(cwd, mod.resolveConfig()), "coding", "dynamicBankId:false falls back to the official static bank name")
+  writeOfficialConfig(home, { ...base, dynamicBankId: false, bankId: "fixed-bank" })
+  equal(mod.bankFor(cwd, mod.resolveConfig()), "fixed-bank", "dynamicBankId:false uses bankId")
 })
 
 await test("a linked worktree of an approved repo follows the main checkout", async () => {
@@ -876,18 +898,18 @@ await test("a linked worktree of an approved repo follows the main checkout", as
   git(["init", "-q"], main)
   git(["commit", "--allow-empty", "-qm", "init"], main)
   git(["worktree", "add", "-q", "--detach", wt], main)
-  writeOfficialConfig(home, { optInOnly: true, optInPaths: [main] })
+  writeOfficialConfig(home, { ...readOfficialConfig(home), optInOnly: true, optInPaths: [main] })
   const mod = await freshModule(home)
   const calls = stubFetch(() => jsonResponse(200))
   await mod.flush(fakeAgent({ id: "session-wt", cwd: wt, events: [userEvent(0, "worktree 里的问题"), assistantEvent(1, "回答")] }))
   equal(calls.length, 1, "the main checkout's approval covers its linked worktree")
   check(calls[0].url.includes(encodeURIComponent(`dsh::${path.basename(main)}`)), "worktree uploads to the main bank")
 
-  writeOfficialConfig(home, { optInOnly: true, optInPaths: [main], resolveWorktrees: false })
+  writeOfficialConfig(home, { ...readOfficialConfig(home), optInOnly: true, optInPaths: [main], resolveWorktrees: false })
   await mod.flush(fakeAgent({ id: "session-wt-off", cwd: wt, events: [userEvent(0, "worktree 关闭折叠"), assistantEvent(1, "回答")] }))
   equal(calls.length, 1, "resolveWorktrees:false rejects the linked worktree")
 
-  writeOfficialConfig(home, { optInOnly: true, mapPathToBank: { [main]: "team::wt" } })
+  writeOfficialConfig(home, { ...readOfficialConfig(home), optInOnly: true, mapPathToBank: { [main]: "team::wt" }, resolveWorktrees: true })
   await mod.flush(fakeAgent({ id: "session-wt-map", cwd: wt, events: [userEvent(0, "worktree 映射"), assistantEvent(1, "回答")] }))
   equal(calls.length, 2, "mapPathToBank of the main checkout approves its linked worktree")
   check(calls[1].url.includes(encodeURIComponent("team::wt")), "the mapped bank is used")
@@ -897,7 +919,7 @@ await test("replayOrphans skips pending writes outside the whitelist or without 
   const { home } = makeHome()
   const inside = mkdtempSync(path.join(tmpdir(), "digest-replay-in-"))
   const outside = mkdtempSync(path.join(tmpdir(), "digest-replay-out-"))
-  writeOfficialConfig(home, { optInOnly: true, optInPaths: [inside] })
+  writeOfficialConfig(home, { ...readOfficialConfig(home), optInOnly: true, optInPaths: [inside] })
   const pending = (id) => ({
     fromSeq: 0,
     toSeq: 1,
@@ -932,7 +954,7 @@ await test("replayOrphans skips pending writes outside the whitelist or without 
 
 await test("adding a workspace to optInPaths later never backfills earlier turns", async () => {
   const { home, cwd } = makeHome()
-  writeOfficialConfig(home, { optInOnly: true, optInPaths: [] })
+  writeOfficialConfig(home, { ...readOfficialConfig(home), optInOnly: true, optInPaths: [] })
   const mod = await freshModule(home)
   const events = [userEvent(0, "加入白名单之前的话"), assistantEvent(1, "加入之前回答")]
   const agent = fakeAgent({ id: "session-late-in", cwd, events })
@@ -941,7 +963,7 @@ await test("adding a workspace to optInPaths later never backfills earlier turns
   equal(calls.length, 0, "outside writes nothing")
   equal(readState(home).sessions["session-late-in"].seq, 1, "cursor has moved past the skipped turn")
 
-  writeOfficialConfig(home, { optInOnly: true, optInPaths: [cwd] })
+  writeOfficialConfig(home, { ...readOfficialConfig(home), optInOnly: true, optInPaths: [cwd] })
   events.push(userEvent(2, "加入白名单之后的话"), assistantEvent(3, "加入之后回答"))
   await mod.flush(agent)
   equal(calls.length, 1, "after approval only the next turn is written")
@@ -952,7 +974,7 @@ await test("adding a workspace to optInPaths later never backfills earlier turns
 
 await test("a workspace removed from the whitelist stops replaying and drops its pending batch", async () => {
   const { home, cwd } = makeHome()
-  writeOfficialConfig(home, { optInOnly: true, optInPaths: [cwd] })
+  writeOfficialConfig(home, { ...readOfficialConfig(home), optInOnly: true, optInPaths: [cwd] })
   const mod = await freshModule(home)
   const calls = stubFetch(() => { throw new Error("connection reset") })
   const agent = fakeAgent({ id: "session-leave", cwd, events: [userEvent(0, "会失败的轮次"), assistantEvent(1, "回答")] })
@@ -960,7 +982,7 @@ await test("a workspace removed from the whitelist stops replaying and drops its
   equal(calls.length, 1, "the write was attempted while approved")
   check(Boolean(readState(home).sessions["session-leave"].pending), "failure kept pending")
 
-  writeOfficialConfig(home, { optInOnly: true, optInPaths: [] })
+  writeOfficialConfig(home, { ...readOfficialConfig(home), optInOnly: true, optInPaths: [] })
   await mod.flush(agent)
   equal(calls.length, 1, "outside the whitelist the pending batch is not retried")
   const state = readState(home).sessions["session-leave"]
@@ -971,7 +993,7 @@ await test("a workspace removed from the whitelist stops replaying and drops its
 await test("mapPathToBank entries both approve a workspace and route its uploads", async () => {
   const { home, cwd } = makeHome()
   const outside = mkdtempSync(path.join(tmpdir(), "digest-map-out-"))
-  writeOfficialConfig(home, { optInOnly: true, mapPathToBank: { [cwd]: "team::shared" } })
+  writeOfficialConfig(home, { ...readOfficialConfig(home), optInOnly: true, mapPathToBank: { [cwd]: "team::shared" } })
   const mod = await freshModule(home)
   const calls = stubFetch(() => jsonResponse(200))
   await mod.flush(fakeAgent({ id: "session-mapped", cwd, events: [userEvent(0, "映射到共享库"), assistantEvent(1, "回答")] }))
@@ -990,6 +1012,7 @@ await test("mapPathToBank takes the longest prefix and overrides bankId", async 
   const nested = path.join(deep, "sub")
   mkdirSync(nested, { recursive: true })
   writeOfficialConfig(home, {
+    ...readOfficialConfig(home),
     optInOnly: true,
     bankId: "fixed::bank",
     mapPathToBank: { [wide]: "team::wide", [deep]: "team::deep" },
