@@ -103,7 +103,8 @@ function findUpstream(explicit) {
 function resolveUpstreamIndependently() {
   const configPath = process.env.HINDSIGHT_CONFIG || path.join(os.homedir(), ".hindsight", "coding-agent.json")
   const file = readJson(configPath) || {}
-  const booleans = new Set(["dynamicBankId", "resolveWorktrees", "disabled", "retainSessions"])
+  const booleans = new Set(["dynamicBankId", "resolveWorktrees", "optInOnly", "disabled", "retainSessions"])
+  const lists = new Set(["optInPaths"])
   const envKeys = {
     HINDSIGHT_API_URL: "apiUrl",
     HINDSIGHT_API_TOKEN: "apiToken",
@@ -111,6 +112,8 @@ function resolveUpstreamIndependently() {
     HINDSIGHT_BANK_ID_TEMPLATE: "bankIdTemplate",
     HINDSIGHT_DYNAMIC_BANK_ID: "dynamicBankId",
     HINDSIGHT_RESOLVE_WORKTREES: "resolveWorktrees",
+    HINDSIGHT_OPT_IN_ONLY: "optInOnly",
+    HINDSIGHT_OPT_IN_PATHS: "optInPaths",
     HINDSIGHT_DISABLED: "disabled",
     HINDSIGHT_RETAIN_SESSIONS: "retainSessions",
   }
@@ -118,34 +121,73 @@ function resolveUpstreamIndependently() {
   for (const [name, key] of Object.entries(envKeys)) {
     const value = process.env[name]
     if (value === undefined || value.trim() === "") continue
-    env[key] = booleans.has(key)
-      ? ["1", "true", "yes", "on"].includes(value.trim().toLowerCase())
-      : value
+    if (booleans.has(key)) {
+      env[key] = ["1", "true", "yes", "on"].includes(value.trim().toLowerCase())
+    } else if (lists.has(key)) {
+      const items = value.split(",").map((entry) => entry.trim()).filter(Boolean)
+      if (items.length) env[key] = items
+    } else {
+      env[key] = value
+    }
   }
   const harness = file.harnesses && typeof file.harnesses === "object" ? file.harnesses.dsh : undefined
   return { ...env, ...file, ...(harness && typeof harness === "object" ? harness : {}) }
 }
 
-function gitProjectName(directory) {
+function gitProjectRoot(directory) {
   const options = { cwd: directory, encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }
   try {
     const common = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], options).trim()
-    if (common && path.basename(common) === ".git") return path.basename(path.dirname(common))
+    if (common && path.basename(common) === ".git") return path.dirname(common)
   } catch {
     /* not a repository */
   }
   try {
     const top = execFileSync("git", ["rev-parse", "--show-toplevel"], options).trim()
-    if (top) return path.basename(top)
+    if (top) return top
   } catch {
     /* not a repository */
   }
-  return path.basename(directory) || "unknown"
+  return undefined
+}
+
+function gitProjectName(directory) {
+  return path.basename(gitProjectRoot(directory) || directory) || "unknown"
 }
 
 /** The official plugin bank rule, re-derived: same template, same placeholders. */
+function upstreamConfiguredDir(dir) {
+  const expanded = dir === "~" || dir.startsWith("~/") ? path.join(os.homedir(), dir.slice(1)) : dir
+  return path.normalize(expanded).replace(new RegExp(`\\${path.sep}+$`), "")
+}
+
+function upstreamMappedBank(cfg, directory) {
+  const map = cfg.mapPathToBank
+  if (!map || typeof map !== "object") return undefined
+  const directories = [path.normalize(directory)]
+  if (cfg.resolveWorktrees ?? true) {
+    const root = gitProjectRoot(directory)
+    const normalizedRoot = root ? path.normalize(root) : ""
+    if (normalizedRoot && normalizedRoot !== directories[0]) directories.push(normalizedRoot)
+  }
+  for (const cwd of directories) {
+    let best
+    for (const [dir, value] of Object.entries(map)) {
+      if (typeof dir !== "string") continue
+      const prefix = upstreamConfiguredDir(dir)
+      if (cwd === prefix || cwd.startsWith(prefix + path.sep)) {
+        if (!best || prefix.length > best.len) best = { len: prefix.length, value }
+      }
+    }
+    if (best) return best.value
+  }
+  return undefined
+}
+
 function upstreamBankFor(cwd, cfg) {
   const directory = path.resolve(cwd)
+  const mapped = upstreamMappedBank(cfg, directory)
+  if (mapped) return mapped
   const dynamic = cfg.dynamicBankId !== undefined ? cfg.dynamicBankId : !cfg.bankId
   if (!dynamic) return cfg.bankId || "coding"
   const template = cfg.bankIdTemplate || "coding-agent::{gitProject}"
@@ -205,6 +247,9 @@ const upstreamProbes = [
   ["bank input is still session.header.cwd", ["agent.session.header.cwd || process.cwd()"]],
   ["subagent sessions are still skipped", ["origin ===", "subagent"]],
   ["HINDSIGHT_RETAIN_SESSIONS is still read", ["HINDSIGHT_RETAIN_SESSIONS"]],
+  ["opt-in gate still reads optInPaths and mapPathToBank", ["function isOptedIn(", "config2.optInPaths", "mapPathToBank"]],
+  ["HINDSIGHT_OPT_IN_ONLY is still read", ["HINDSIGHT_OPT_IN_ONLY"]],
+  ["HINDSIGHT_OPT_IN_PATHS is still read", ["HINDSIGHT_OPT_IN_PATHS"]],
 ]
 for (const [name, needles] of upstreamProbes) {
   if (upstreamDist === undefined) {
@@ -217,10 +262,27 @@ for (const [name, needles] of upstreamProbes) {
 }
 
 // ---- configuration parity -------------------------------------------------
-const parityKeys = ["apiUrl", "apiToken", "bankId", "bankIdTemplate", "dynamicBankId", "resolveWorktrees", "disabled", "retainSessions"]
+const parityKeys = [
+  "apiUrl", "apiToken", "bankId", "bankIdTemplate", "dynamicBankId", "resolveWorktrees",
+  "optInOnly", "optInPaths", "mapPathToBank", "disabled", "retainSessions",
+]
 const drift = parityKeys.filter((key) => JSON.stringify(ours[key]) !== JSON.stringify(theirs[key]))
 record("config", "our reader agrees with the upstream resolver", drift.length === 0 ? OK : FAIL,
   drift.length === 0 ? "same keys, same values" : `differs on: ${drift.join(", ")}`)
+const upstreamOptIn = {
+  optInOnly: theirs.optInOnly ?? false,
+  optInPaths: Array.isArray(theirs.optInPaths)
+    ? theirs.optInPaths.filter((entry) => typeof entry === "string" && entry.trim() !== "")
+    : [],
+  mapPathToBank: theirs.mapPathToBank,
+}
+const ourOptIn = {
+  optInOnly: config.optInOnly,
+  optInPaths: config.optInPaths,
+  mapPathToBank: config.mapPathToBank,
+}
+record("config", "resolved opt-in keys match upstream", JSON.stringify(ourOptIn) === JSON.stringify(upstreamOptIn) ? OK : FAIL,
+  JSON.stringify(ourOptIn) === JSON.stringify(upstreamOptIn) ? "optInOnly / optInPaths / mapPathToBank" : `ours=${JSON.stringify(ourOptIn)} upstream=${JSON.stringify(upstreamOptIn)}`)
 record("config", "official session write-back is off", config.upstreamRetainSessions ? FAIL : OK,
   config.upstreamRetainSessions
     ? "retainSessions resolves true — both plugins will append to the same conversation:<id> document"

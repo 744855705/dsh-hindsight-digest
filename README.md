@@ -70,7 +70,8 @@ official plugin resolves, so both halves read one configuration:
 
 1. the environment — `HINDSIGHT_API_URL`, `HINDSIGHT_API_TOKEN`,
    `HINDSIGHT_BANK_ID`, `HINDSIGHT_BANK_ID_TEMPLATE`, `HINDSIGHT_DYNAMIC_BANK_ID`,
-   `HINDSIGHT_RESOLVE_WORKTREES`, `HINDSIGHT_DISABLED`, `HINDSIGHT_RETAIN_SESSIONS`
+   `HINDSIGHT_RESOLVE_WORKTREES`, `HINDSIGHT_OPT_IN_ONLY`, `HINDSIGHT_OPT_IN_PATHS`,
+   `HINDSIGHT_DISABLED`, `HINDSIGHT_RETAIN_SESSIONS`
 2. `$HINDSIGHT_CONFIG`, default `~/.hindsight/coding-agent.json` — shared with
    every Hindsight coding agent; its `harnesses.dsh` layer wins over its top level
 3. `~/.dsh/hindsight-digest.json` — this plugin only
@@ -82,6 +83,9 @@ official plugin resolves, so both halves read one configuration:
 | `bankId` | pin one bank, overriding the template (unless `dynamicBankId: true`) |
 | `bankIdTemplate` | default `dsh::{gitProject}`; placeholders match the official plugin — `{gitProject}` `{project}` `{harness}` `{channel}` `{user}`, and an unknown name becomes `unknown` |
 | `resolveWorktrees` | `false` keeps `{gitProject}` at the plain directory name |
+| `optInOnly` | `true` runs the official opt-in whitelist: anything outside `optInPaths` / `mapPathToBank` is inert — no upload, no bank creation; default `false` |
+| `optInPaths` | directory prefixes approved under `optInOnly`; `~` is expanded, prefixes match on path boundaries, and each linked worktree follows its main checkout when `resolveWorktrees` is on. Comma-separated in `HINDSIGHT_OPT_IN_PATHS` |
+| `mapPathToBank` | absolute path prefix → bank id; a mapping counts as opted in under `optInOnly`, overrides `bankId`/the template, and the longest prefix wins |
 | `dynamicBankId` | `true` renders the template even when `bankId` is set |
 | `disabled` | `true` writes nothing |
 
@@ -90,8 +94,23 @@ linked worktree does not mint a second bank. `retainSessions` is read but never
 obeyed here: it belongs to the official plugin, and this plugin only reports
 when that write-back has been turned back on.
 
+### Opt-in whitelist
+
+The opt-in gate and config layering are copied from
+`@vectorize-io/hindsight-coding-agents@0.9.1` (`dist/dsh.js`) into
+`src/official-gate.js`, so `optInOnly` / `optInPaths` / `mapPathToBank` read from
+the shared official file (or `HINDSIGHT_OPT_IN_ONLY` / `HINDSIGHT_OPT_IN_PATHS`)
+govern both halves identically. Outside the whitelist this plugin resolves no
+bank and sends no upload or bank-creation request. The session cursor still
+advances past skipped turns and any failed pending batch is dropped, so a
+directory added to the whitelist later never backfills turns produced while it
+was outside. Pending replays check each record's `cwd`; older records without
+one are skipped while `optInOnly` is on (fail closed). These keys plus the
+worktree folding used by the whitelist/mapping are read only from the official
+layers: `~/.dsh/hindsight-digest.json` cannot loosen or rewrite them.
+
 State lives in `~/.dsh/hindsight-digest/state.json`: one record per session with
-the last processed `seq`, the `bank` it writes to, and any `pending` batch. It is written atomically (tmp + rename); if it cannot
+the last processed `seq`, `cwd`, the `bank` it writes to, and any `pending` batch. It is written atomically (tmp + rename); if it cannot
 be written the plugin keeps the cursor in memory for the life of the process and
 says so once.
 
@@ -134,7 +153,7 @@ says so once.
 
 The official package keeps its own half mounted; this plugin replaces only its
 session write-back, which stays off while `retainSessions` resolves to `false`.
-Eleven contracts have to keep holding for the pair to coexist and for the digest
+Twelve contracts have to keep holding for the pair to coexist and for the digest
 to see real turns:
 
 | # | contract | checked by |
@@ -150,6 +169,7 @@ to see real turns:
 | 9 | `Session.header` keeps `id`/`cwd`/`origin`, and `inheritedEventCount` still cuts the fork prefix | `bin/compat.js` (dsh) |
 | 10 | the digest's inputs keep their shape: `user/message` `source.kind`, text blocks, `ask_user_question` answers | `bin/compat.js` (dsh) |
 | 11 | `engines.dsh` accepts the running release | `bin/compat.js` (declared) |
+| 12 | the official opt-in gate (`isOptedIn` / `optInPaths` / `mapPathToBank`) and `HINDSIGHT_OPT_IN_*` still exist upstream; both readers agree on the resolved opt-in keys | `bin/compat.js` (upstream, config) |
 
 Run `node bin/compat.js` after every DSH or upstream upgrade: it reads the
 installed packages and the resolved configuration, prints `OK` / `WARN` /

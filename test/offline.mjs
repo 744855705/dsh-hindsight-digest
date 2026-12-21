@@ -15,10 +15,12 @@
 
 import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { zstdDecompressSync } from "node:zlib"
+
+import { isOptedIn, mappedBank } from "../src/official-gate.js"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.dirname(HERE)
@@ -56,12 +58,20 @@ const HOUR = 3600_000
 function makeHome() {
   const home = mkdtempSync(path.join(tmpdir(), "digest-home-"))
   const cwd = mkdtempSync(path.join(tmpdir(), "digest-cwd-"))
+  // Isolate every case from the real ~/.hindsight/coding-agent.json: the
+  // official file is now part of this plugin's config resolution too.
+  writeFileSync(path.join(home, "official-config.json"), "{}")
+  process.env.HINDSIGHT_CONFIG = path.join(home, "official-config.json")
   writeFileSync(path.join(home, "hindsight-digest.json"), JSON.stringify({
     apiUrl: "http://digest.invalid:39197",
     apiToken: "test-token-000000000000",
     bankIdTemplate: "dsh::{gitProject}",
   }))
   return { home, cwd }
+}
+
+function writeOfficialConfig(home, config) {
+  writeFileSync(path.join(home, "official-config.json"), JSON.stringify(config))
 }
 
 function readState(home) {
@@ -743,6 +753,252 @@ await test("startup replays a pending left by the previous process", async () =>
   equal(calls.length, 1, "startup replay happened")
   equal(calls[0].body.operation_id, pending.operationId, "same operation_id")
   check(!readState(home).sessions["session-previous"].pending, "pending cleared")
+})
+
+// ---------------------------------------------------------------------------
+// opt-in whitelist (copied official gate)
+// ---------------------------------------------------------------------------
+
+await test("optInOnly uploads inside optInPaths and stays inert outside", async () => {
+  const { home, cwd } = makeHome()
+  writeOfficialConfig(home, { optInOnly: true, optInPaths: [cwd] })
+  const outside = mkdtempSync(path.join(tmpdir(), "digest-outside-"))
+  const mod = await freshModule(home)
+  const calls = stubFetch(() => jsonResponse(200))
+  await mod.flush(fakeAgent({ id: "session-in", cwd, events: [userEvent(0, "白名单内"), assistantEvent(1, "回答")] }))
+  equal(calls.length, 1, "inside the whitelist writes")
+  check(calls[0].body.items[0].content.includes("白名单内"), "inside content written")
+
+  await mod.flush(fakeAgent({ id: "session-out", cwd: outside, events: [userEvent(0, "白名单外"), assistantEvent(1, "回答")] }))
+  equal(calls.length, 1, "outside makes no HTTP request at all (no POST, no bank PUT)")
+  const state = readState(home)
+  equal(state.sessions["session-out"].seq, 1, "outside cursor still advances")
+  equal(state.sessions["session-out"].writes, 0, "outside recorded no write")
+  equal(state.sessions["session-out"].cwd, outside, "outside record keeps cwd for replay gating")
+})
+
+await test("optInPaths matches prefixes on directory boundaries only", async () => {
+  const { home } = makeHome()
+  const base = mkdtempSync(path.join(tmpdir(), "digest-prefix-"))
+  const allowed = path.join(base, "work", "foo")
+  const sibling = path.join(base, "work", "foobar")
+  const child = path.join(allowed, "sub")
+  mkdirSync(child, { recursive: true })
+  mkdirSync(sibling, { recursive: true })
+  writeOfficialConfig(home, { optInOnly: true, optInPaths: [allowed] })
+  const mod = await freshModule(home)
+  const calls = stubFetch(() => jsonResponse(200))
+  await mod.flush(fakeAgent({ id: "session-child", cwd: child, events: [userEvent(0, "子目录"), assistantEvent(1, "回答")] }))
+  equal(calls.length, 1, "a subdirectory is inside the prefix")
+  await mod.flush(fakeAgent({ id: "session-sibling", cwd: sibling, events: [userEvent(0, "兄弟目录"), assistantEvent(1, "回答")] }))
+  equal(calls.length, 1, "a sibling sharing the string prefix is outside")
+  check(isOptedIn({ optInOnly: false, optInPaths: [] }, sibling), "the gate is open everywhere without optInOnly")
+})
+
+await test("optInPaths expands ~ against the home directory", async () => {
+  const homeRelative = path.relative(homedir(), ROOT)
+  if (homeRelative.startsWith("..") || path.isAbsolute(homeRelative)) {
+    console.log("     (skipped: repo is not under the home directory)")
+    return
+  }
+  const config = { optInOnly: true, optInPaths: [`~${path.sep}${homeRelative}`], resolveWorktrees: false }
+  check(isOptedIn(config, ROOT), "~ path approves the workspace")
+  check(!isOptedIn(config, mkdtempSync(path.join(tmpdir(), "digest-tilde-out-"))), "a directory outside the prefix is rejected")
+  equal(mappedBank({ mapPathToBank: { [`~${path.sep}${homeRelative}`]: "team::tilde" }, resolveWorktrees: false }, ROOT), "team::tilde", "mapping keys expand ~ too")
+})
+
+await test("HINDSIGHT_OPT_IN_ONLY and HINDSIGHT_OPT_IN_PATHS drive the gate", async () => {
+  const { home } = makeHome()
+  const allowed = mkdtempSync(path.join(tmpdir(), "digest-env-in-"))
+  const outside = mkdtempSync(path.join(tmpdir(), "digest-env-out-"))
+  process.env.HINDSIGHT_OPT_IN_ONLY = "true"
+  process.env.HINDSIGHT_OPT_IN_PATHS = `${allowed}, ${path.join(allowed, "nested")}`
+  try {
+    const mod = await freshModule(home)
+    const config = mod.resolveConfig()
+    equal(config.optInOnly, true, "env opt-in switch")
+    equal(config.optInPaths, [allowed, path.join(allowed, "nested")], "env list parsed like upstream")
+    const calls = stubFetch(() => jsonResponse(200))
+    await mod.flush(fakeAgent({ id: "session-env-in", cwd: allowed, events: [userEvent(0, "环境白名单内"), assistantEvent(1, "回答")] }))
+    equal(calls.length, 1, "inside env whitelist writes")
+    await mod.flush(fakeAgent({ id: "session-env-out", cwd: outside, events: [userEvent(0, "环境白名单外"), assistantEvent(1, "回答")] }))
+    equal(calls.length, 1, "outside env whitelist makes no request")
+  } finally {
+    delete process.env.HINDSIGHT_OPT_IN_ONLY
+    delete process.env.HINDSIGHT_OPT_IN_PATHS
+  }
+})
+
+await test("harnesses.dsh layer wins over the shared file for the whitelist", async () => {
+  const { home, cwd } = makeHome()
+  const outside = mkdtempSync(path.join(tmpdir(), "digest-harness-out-"))
+  writeOfficialConfig(home, {
+    optInOnly: true,
+    optInPaths: [outside],
+    harnesses: { dsh: { optInOnly: true, optInPaths: [cwd] } },
+  })
+  const mod = await freshModule(home)
+  const calls = stubFetch(() => jsonResponse(200))
+  await mod.flush(fakeAgent({ id: "session-harness-in", cwd, events: [userEvent(0, "harness 层批准"), assistantEvent(1, "回答")] }))
+  equal(calls.length, 1, "the harness layer optInPaths applies")
+  await mod.flush(fakeAgent({ id: "session-harness-out", cwd: outside, events: [userEvent(0, "harness 层未批准"), assistantEvent(1, "回答")] }))
+  equal(calls.length, 1, "the top-level list does not approve outside")
+})
+
+await test("the private override file cannot loosen the official whitelist", async () => {
+  const { home, cwd } = makeHome()
+  const outside = mkdtempSync(path.join(tmpdir(), "digest-private-out-"))
+  writeOfficialConfig(home, { optInOnly: true, optInPaths: [cwd] })
+  const override = path.join(home, "hindsight-digest.json")
+  const base = JSON.parse(readFileSync(override, "utf8"))
+  writeFileSync(override, JSON.stringify({ ...base, optInOnly: false, optInPaths: [outside] }))
+  const mod = await freshModule(home)
+  const config = mod.resolveConfig()
+  equal(config.optInOnly, true, "resolved optInOnly comes from the official config")
+  equal(config.optInPaths, [cwd], "resolved optInPaths comes from the official config")
+  const calls = stubFetch(() => jsonResponse(200))
+  await mod.flush(fakeAgent({ id: "session-private-in", cwd, events: [userEvent(0, "官方白名单内"), assistantEvent(1, "回答")] }))
+  equal(calls.length, 1, "the official whitelist still approves cwd")
+  await mod.flush(fakeAgent({ id: "session-private-out", cwd: outside, events: [userEvent(0, "私有覆盖想放行"), assistantEvent(1, "回答")] }))
+  equal(calls.length, 1, "the private override cannot approve outside or disable optInOnly")
+})
+
+await test("a linked worktree of an approved repo follows the main checkout", async () => {
+  const { home } = makeHome()
+  const main = mkdtempSync(path.join(tmpdir(), "digest-main-"))
+  const wtParent = mkdtempSync(path.join(tmpdir(), "digest-wt-"))
+  const wt = path.join(wtParent, "linked")
+  const git = (args, cwd) => execFileSync("git", args, {
+    cwd,
+    stdio: "ignore",
+    env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@invalid" },
+  })
+  git(["init", "-q"], main)
+  git(["commit", "--allow-empty", "-qm", "init"], main)
+  git(["worktree", "add", "-q", "--detach", wt], main)
+  writeOfficialConfig(home, { optInOnly: true, optInPaths: [main] })
+  const mod = await freshModule(home)
+  const calls = stubFetch(() => jsonResponse(200))
+  await mod.flush(fakeAgent({ id: "session-wt", cwd: wt, events: [userEvent(0, "worktree 里的问题"), assistantEvent(1, "回答")] }))
+  equal(calls.length, 1, "the main checkout's approval covers its linked worktree")
+  check(calls[0].url.includes(encodeURIComponent(`dsh::${path.basename(main)}`)), "worktree uploads to the main bank")
+
+  writeOfficialConfig(home, { optInOnly: true, optInPaths: [main], resolveWorktrees: false })
+  await mod.flush(fakeAgent({ id: "session-wt-off", cwd: wt, events: [userEvent(0, "worktree 关闭折叠"), assistantEvent(1, "回答")] }))
+  equal(calls.length, 1, "resolveWorktrees:false rejects the linked worktree")
+
+  writeOfficialConfig(home, { optInOnly: true, mapPathToBank: { [main]: "team::wt" } })
+  await mod.flush(fakeAgent({ id: "session-wt-map", cwd: wt, events: [userEvent(0, "worktree 映射"), assistantEvent(1, "回答")] }))
+  equal(calls.length, 2, "mapPathToBank of the main checkout approves its linked worktree")
+  check(calls[1].url.includes(encodeURIComponent("team::wt")), "the mapped bank is used")
+})
+
+await test("replayOrphans skips pending writes outside the whitelist or without cwd", async () => {
+  const { home } = makeHome()
+  const inside = mkdtempSync(path.join(tmpdir(), "digest-replay-in-"))
+  const outside = mkdtempSync(path.join(tmpdir(), "digest-replay-out-"))
+  writeOfficialConfig(home, { optInOnly: true, optInPaths: [inside] })
+  const pending = (id) => ({
+    fromSeq: 0,
+    toSeq: 1,
+    operationId: "11111111-1111-5111-8111-111111111111",
+    item: {
+      content: `## 用户\n\n${id}`,
+      document_id: `conversation:${id}`,
+      update_mode: "append",
+      timestamp: "2026-12-20T00:00:00.000Z",
+      tags: ["source:conversation", "harness:dsh"],
+    },
+  })
+  mkdirSync(path.join(home, "hindsight-digest"), { recursive: true })
+  writeFileSync(path.join(home, "hindsight-digest", "state.json"), JSON.stringify({
+    version: 2,
+    sessions: {
+      inside: { seq: -1, bank: `dsh::${path.basename(inside)}`, cwd: inside, pending: pending("inside") },
+      outside: { seq: -1, bank: `dsh::${path.basename(outside)}`, cwd: outside, pending: pending("outside") },
+      legacy: { seq: -1, bank: "dsh::legacy", pending: pending("legacy") },
+    },
+  }))
+  const mod = await freshModule(home)
+  const calls = stubFetch(() => jsonResponse(200))
+  await mod.replayOrphans("other-session")
+  equal(calls.length, 1, "only the whitelisted pending write is replayed")
+  check(calls[0].url.includes(encodeURIComponent(`dsh::${path.basename(inside)}`)), "the inside bank was used")
+  const state = readState(home)
+  check(!state.sessions.inside.pending, "inside pending cleared")
+  check(Boolean(state.sessions.outside.pending), "outside pending left alone")
+  check(Boolean(state.sessions.legacy.pending), "legacy pending without cwd left alone")
+})
+
+await test("adding a workspace to optInPaths later never backfills earlier turns", async () => {
+  const { home, cwd } = makeHome()
+  writeOfficialConfig(home, { optInOnly: true, optInPaths: [] })
+  const mod = await freshModule(home)
+  const events = [userEvent(0, "加入白名单之前的话"), assistantEvent(1, "加入之前回答")]
+  const agent = fakeAgent({ id: "session-late-in", cwd, events })
+  const calls = stubFetch(() => jsonResponse(200))
+  await mod.flush(agent)
+  equal(calls.length, 0, "outside writes nothing")
+  equal(readState(home).sessions["session-late-in"].seq, 1, "cursor has moved past the skipped turn")
+
+  writeOfficialConfig(home, { optInOnly: true, optInPaths: [cwd] })
+  events.push(userEvent(2, "加入白名单之后的话"), assistantEvent(3, "加入之后回答"))
+  await mod.flush(agent)
+  equal(calls.length, 1, "after approval only the next turn is written")
+  const content = calls[0].body.items[0].content
+  check(content.includes("加入白名单之后的话"), "the post-approval turn is written")
+  check(!content.includes("加入白名单之前的话") && !content.includes("加入之前回答"), "pre-approval turns are not backfilled")
+})
+
+await test("a workspace removed from the whitelist stops replaying and drops its pending batch", async () => {
+  const { home, cwd } = makeHome()
+  writeOfficialConfig(home, { optInOnly: true, optInPaths: [cwd] })
+  const mod = await freshModule(home)
+  const calls = stubFetch(() => { throw new Error("connection reset") })
+  const agent = fakeAgent({ id: "session-leave", cwd, events: [userEvent(0, "会失败的轮次"), assistantEvent(1, "回答")] })
+  await mod.flush(agent)
+  equal(calls.length, 1, "the write was attempted while approved")
+  check(Boolean(readState(home).sessions["session-leave"].pending), "failure kept pending")
+
+  writeOfficialConfig(home, { optInOnly: true, optInPaths: [] })
+  await mod.flush(agent)
+  equal(calls.length, 1, "outside the whitelist the pending batch is not retried")
+  const state = readState(home).sessions["session-leave"]
+  check(!state.pending, "pending dropped")
+  equal(state.seq, 1, "cursor advanced past the skipped batch")
+})
+
+await test("mapPathToBank entries both approve a workspace and route its uploads", async () => {
+  const { home, cwd } = makeHome()
+  const outside = mkdtempSync(path.join(tmpdir(), "digest-map-out-"))
+  writeOfficialConfig(home, { optInOnly: true, mapPathToBank: { [cwd]: "team::shared" } })
+  const mod = await freshModule(home)
+  const calls = stubFetch(() => jsonResponse(200))
+  await mod.flush(fakeAgent({ id: "session-mapped", cwd, events: [userEvent(0, "映射到共享库"), assistantEvent(1, "回答")] }))
+  equal(calls.length, 1, "mapPathToBank approves the path under optInOnly")
+  equal(calls[0].url, `http://digest.invalid:39197/v1/default/banks/${encodeURIComponent("team::shared")}/memories`, "mapped bank used")
+  equal(readState(home).sessions["session-mapped"].bank, "team::shared", "state stores the mapped bank")
+  await mod.flush(fakeAgent({ id: "session-mapped-out", cwd: outside, events: [userEvent(0, "不在映射里"), assistantEvent(1, "回答")] }))
+  equal(calls.length, 1, "an unmapped directory stays inert")
+})
+
+await test("mapPathToBank takes the longest prefix and overrides bankId", async () => {
+  const { home } = makeHome()
+  const base = mkdtempSync(path.join(tmpdir(), "digest-map-longest-"))
+  const wide = path.join(base, "work")
+  const deep = path.join(wide, "proj")
+  const nested = path.join(deep, "sub")
+  mkdirSync(nested, { recursive: true })
+  writeOfficialConfig(home, {
+    optInOnly: true,
+    bankId: "fixed::bank",
+    mapPathToBank: { [wide]: "team::wide", [deep]: "team::deep" },
+  })
+  const mod = await freshModule(home)
+  const calls = stubFetch(() => jsonResponse(200))
+  await mod.flush(fakeAgent({ id: "session-map-deep", cwd: nested, events: [userEvent(0, "最长前缀"), assistantEvent(1, "回答")] }))
+  equal(calls.length, 1, "mapped path writes")
+  equal(calls[0].url, `http://digest.invalid:39197/v1/default/banks/${encodeURIComponent("team::deep")}/memories`, "longest prefix wins over wider mapping and bankId")
 })
 
 // ---------------------------------------------------------------------------

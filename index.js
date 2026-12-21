@@ -30,6 +30,7 @@ import os from "node:os"
 import path from "node:path"
 
 import { extractDigest } from "./src/digest.js"
+import { isOptedIn, mappedBank, readOfficialConfig } from "./src/official-gate.js"
 
 export const name = "hindsight-digest"
 
@@ -44,24 +45,13 @@ const STATE_VERSION = 2
 const MAX_STATE_SESSIONS = 200
 
 /**
- * The environment keys the official plugin reads. Both halves of the pair must
- * resolve the same server, bank and opt-out from one place, so this plugin
- * reads them too, in the same order (see `upstreamConfig`).
+ * Environment names still read directly here. Every other setting — including
+ * the opt-in whitelist — goes through the official resolver copied into
+ * `src/official-gate.js`, so both plugins read the same shared config.
  */
-const ENV = {
-  config: "HINDSIGHT_CONFIG",
-  apiUrl: "HINDSIGHT_API_URL",
-  apiToken: "HINDSIGHT_API_TOKEN",
-  bankId: "HINDSIGHT_BANK_ID",
-  bankIdTemplate: "HINDSIGHT_BANK_ID_TEMPLATE",
-  dynamicBankId: "HINDSIGHT_DYNAMIC_BANK_ID",
-  resolveWorktrees: "HINDSIGHT_RESOLVE_WORKTREES",
-  disabled: "HINDSIGHT_DISABLED",
-  retainSessions: "HINDSIGHT_RETAIN_SESSIONS",
-  channel: "HINDSIGHT_CHANNEL_ID",
-  user: "HINDSIGHT_USER_ID",
-}
-const ENV_BOOLEANS = new Set(["dynamicBankId", "resolveWorktrees", "disabled", "retainSessions"])
+const CONFIG_ENV = "HINDSIGHT_CONFIG"
+const CHANNEL_ENV = "HINDSIGHT_CHANNEL_ID"
+const USER_ENV = "HINDSIGHT_USER_ID"
 
 // ---------------------------------------------------------------------------
 // paths
@@ -84,7 +74,7 @@ function overrideConfigFile() {
 }
 
 function sharedConfigFile() {
-  return process.env[ENV.config] || path.join(homeDir(), ".hindsight", "coding-agent.json")
+  return process.env[CONFIG_ENV] || path.join(homeDir(), ".hindsight", "coding-agent.json")
 }
 
 // ---------------------------------------------------------------------------
@@ -138,33 +128,9 @@ function noteObsoleteInterval(merged) {
   logWarn("flushIntervalMinutes is no longer used (writes happen every turn); ignoring it")
 }
 
-/** The environment layer, typed the way the official plugin types it. */
-function envConfig() {
-  const out = {}
-  for (const [key, name] of Object.entries(ENV)) {
-    if (key === "config") continue
-    const value = process.env[name]
-    if (value === undefined || value.trim() === "") continue
-    out[key] = ENV_BOOLEANS.has(key)
-      ? ["1", "true", "yes", "on"].includes(value.trim().toLowerCase())
-      : value
-  }
-  return out
-}
-
-/**
- * Exactly what the official plugin resolves: the environment first, then the
- * shared file over it, then that file's `harnesses.dsh` layer over everything.
- * Keeping this in one function is what makes the bank and the opt-out agree.
- */
+/** The official plugin's raw config: env, then file, then `harnesses.dsh`. */
 export function upstreamConfig() {
-  const file = readJsonFile(sharedConfigFile()) ?? {}
-  const harness = file.harnesses && typeof file.harnesses === "object" ? file.harnesses[HARNESS] : undefined
-  return {
-    ...envConfig(),
-    ...file,
-    ...(harness && typeof harness === "object" ? harness : {}),
-  }
+  return readOfficialConfig(sharedConfigFile(), HARNESS)
 }
 
 /**
@@ -176,8 +142,9 @@ export function upstreamConfig() {
  * no copy of these files).
  */
 export function resolveConfig() {
+  const upstream = upstreamConfig()
   const override = readJsonFile(overrideConfigFile()) ?? {}
-  const merged = { ...upstreamConfig(), ...override }
+  const merged = { ...upstream, ...override }
   noteObsoleteInterval(merged)
   const apiUrl = typeof merged.apiUrl === "string" ? merged.apiUrl.trim().replace(/\/+$/, "") : ""
   const apiToken = typeof merged.apiToken === "string" ? merged.apiToken.trim() : ""
@@ -190,6 +157,18 @@ export function resolveConfig() {
     apiToken,
     template,
     fixedBank,
+    // Same resolution as upstream's resolveConfig, read ONLY from the official
+    // layers: a plugin-private override file must not be able to loosen or
+    // rewrite the whitelist.
+    optInOnly: upstream.optInOnly ?? false,
+    optInPaths: Array.isArray(upstream.optInPaths)
+      ? upstream.optInPaths.filter((entry) => typeof entry === "string" && entry.trim() !== "")
+      : [],
+    mapPathToBank: upstream.mapPathToBank,
+    // The worktree folding used by the whitelist/mapping stays the official
+    // value; `resolveWorktrees` above keeps the legacy plugin-override meaning
+    // for this plugin's own bank naming.
+    upstreamResolveWorktrees: upstream.resolveWorktrees,
     // `dynamicBankId: true` means "ignore bankId and render the template".
     dynamic: merged.dynamicBankId === true,
     // `false` keeps `{gitProject}` at the plain directory name, as upstream does.
@@ -262,15 +241,27 @@ export function applyTemplate(template, resolvers) {
 }
 
 export function bankFor(cwd, config) {
-  if (!config.dynamic && config.fixedBank) return config.fixedBank
   const directory = path.resolve(cwd || process.cwd())
+  const mapped = mappedBank(gateConfig(config), directory)
+  if (mapped) return mapped
+  if (!config.dynamic && config.fixedBank) return config.fixedBank
   return applyTemplate(config.template, {
     harness: () => HARNESS,
     project: () => path.basename(directory) || "workspace",
     gitProject: () => projectName(directory, config.resolveWorktrees !== false),
-    channel: () => process.env[ENV.channel] || "default",
-    user: () => process.env[ENV.user] || "anonymous",
+    channel: () => process.env[CHANNEL_ENV] || "default",
+    user: () => process.env[USER_ENV] || "anonymous",
   })
+}
+
+/** The official config view for whitelist and path-to-bank mapping. */
+function gateConfig(config) {
+  return {
+    optInOnly: config.optInOnly,
+    optInPaths: config.optInPaths,
+    mapPathToBank: config.mapPathToBank,
+    resolveWorktrees: config.upstreamResolveWorktrees,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -528,10 +519,6 @@ export async function flushSession(target) {
   if (own.length === 0) return
 
   const cwd = session.header.cwd || process.cwd()
-  const bank = bankFor(cwd, config)
-  if (!bank) return
-  const branch = branchFor(cwd)
-
   const sessions = loadState().sessions
   let record = sessions[sessionId]
   if (!record || typeof record.seq !== "number") {
@@ -552,11 +539,31 @@ export async function flushSession(target) {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       writes: 0,
-      bank,
+      cwd,
     }
     if (cursor >= inherited) record.skippedBackfill = true
     saveState()
   }
+
+  record.cwd = cwd
+
+  // The official plugin's opt-in gate is checked before any bank resolution
+  // or request: outside the whitelist nothing may be uploaded or created. The
+  // cursor still advances and a pending batch is dropped, so a directory added
+  // to optInPaths later never backfills turns produced while it was outside.
+  if (!isOptedIn(gateConfig(config), cwd)) {
+    for (const event of own) {
+      if (event.seq > record.seq) record.seq = event.seq
+    }
+    delete record.pending
+    record.updatedAt = new Date().toISOString()
+    saveState()
+    return
+  }
+
+  const bank = bankFor(cwd, config)
+  if (!bank) return
+  const branch = branchFor(cwd)
 
   // The bank is kept on the record so a failed write can be replayed from
   // another session, with no live agent to ask for a cwd.
@@ -603,6 +610,7 @@ export async function flushSession(target) {
 }
 
 let replayingOrphans = false
+let orphanCwdWarned = false
 
 /**
  * Re-send a failed write that belongs to a session other than the one being
@@ -625,6 +633,14 @@ export async function replayOrphans(currentSessionId) {
       const bank = typeof record.bank === "string" && record.bank ? record.bank : ""
       if (!bank) {
         logWarn(`pending write for ${sessionId} has no recorded bank (pre-0.3.1 state); leaving it alone`)
+        continue
+      }
+      const cwd = typeof record.cwd === "string" && record.cwd ? record.cwd : undefined
+      if (cwd ? !isOptedIn(gateConfig(config), cwd) : config.optInOnly) {
+        if (!cwd && !orphanCwdWarned) {
+          orphanCwdWarned = true
+          logWarn(`skipping pending write for ${sessionId}: no cwd recorded and optInOnly is on`)
+        }
         continue
       }
       if (!(await postRetain(config, bank, pending))) continue
